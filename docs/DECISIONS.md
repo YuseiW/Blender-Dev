@@ -150,3 +150,7 @@ Qt process exit disables camera overlay for all Scenes and removes only AnimRef-
 ## Phase V-5.2 (2026-11-25 JST)
 
 旧Image Editorの画像を上書きしない。旧Viewer登録を停止し、データモデル、JSON、IPC、カメラ重畳およびR-7.1終了処理を維持する。
+
+## Phase V-5.3 (2026-11-25 JST)
+
+旧Viewerの登録停止後、未使用の旧Viewerソースと表示専用関数を撤去。画像登録、資料解決、JSON、IPC、カメラ重畳は維持する。

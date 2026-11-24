@@ -756,3 +756,7 @@ Qt process exit disables camera overlay for all Scenes and removes only AnimRef-
 ## Phase V-5.2 (2026-11-25 JST)
 
 事前確認: cf31df16、現行仕様・判断履歴・ログを確認。Phase R完了およびR-7.1成功はユーザー報告。V-5.2で旧同期と旧Viewer登録を停止。新規非GUI契約試験を追加。ローカル回帰試験・Blender実機確認は適用後に実施。V-5.3で未使用ファイルを削除予定。
+
+## Phase V-5.3 (2026-11-25 JST)
+
+事前確認: GitHub cf31df16、V-5.2成功はユーザー報告。V-5.3で旧Viewer 3ファイルと表示専用4関数を撤去し、旧UI撤去受入試験を通常回帰へ復帰。実機確認は適用後。

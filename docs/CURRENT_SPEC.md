@@ -209,3 +209,7 @@ Qt process exit disables camera overlay for all Scenes and removes only AnimRef-
 ## Phase V-5.2 (2026-11-25 JST)
 
 旧Image Editorへの自動・手動画像同期を廃止。Qt Viewerとカメラ重畳を表示経路とする。旧Viewer Operator/Panelの登録を停止し、ファイル削除はV-5.3へ分離。sync_reference_displayは資料解決のみ（OKは画像表示成功を意味しない）。
+
+## Phase V-5.3 (2026-11-25 JST)
+
+V-5.2の実機成功はユーザー報告。旧Image Editor Viewerの3モジュールと旧表示専用4関数を削除する。Qt Viewerとカメラ重畳を維持。互換用の資料解決関数と手動確認Operatorは維持する。

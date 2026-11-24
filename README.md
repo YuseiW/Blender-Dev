@@ -12,6 +12,6 @@ BlenderのTimelineと絵コンテ・レイアウト・原画を連携する制�
 
 ## テスト
 
-`python tests/run_regression.py` は非GUI回帰試験。`tests/integration_smoke.py` はBlender内で実行する。`tests/pending/` は旧UI撤去後に実行する受入試験であり、通常回帰試験から除外する。
+`python tests/run_regression.py` は非GUI回帰試験。`tests/integration_smoke.py` はBlender内で実行する。旧UI撤去の受入試験も通常回帰試験に含める。
 
 仕様と開発履歴は `docs/` を参照。

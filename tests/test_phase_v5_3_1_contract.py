@@ -2,17 +2,17 @@
 import ast
 from pathlib import Path
 
-ROOT=Path(__file__).resolve().parents[2]
+ROOT=Path(__file__).resolve().parents[1]
 ADDON=ROOT/'scripts/addons/anim_reference_tool'
 OLD=(
  'ui/viewer_panel.py','ui/reference_editor.py','ui/manager_panels.py',
- 'operators/viewer.py','operators/manager_workspace.py',
+ 'operators/viewer.py','operators/manager_workspace.py', 'managers/viewer_manager.py',
 )
 REQUIRED=(
  'ui/__init__.py','operators/__init__.py','ui/main_panel.py',
  'qt/qt_manager_app.py','qt/qt_viewer_page.py','operators/manager_external.py',
  'managers/camera_overlay_manager.py','managers/timeline_manager.py','managers/image_manager.py',
- 'managers/viewer_manager.py',
+ 
 )
 
 
