@@ -51,8 +51,12 @@ class ProjectHistory:
                 self.clear("AnimRefの外でProjectが変更されたため、編集履歴を初期化しました。")
         self._token, self._owner = token, owner
 
-    def state(self, project):
-        self._reconcile(project)
+    @property
+    def version(self):
+        return self._version
+
+    def state(self, project, materials=None):
+        self._reconcile(project, materials)
         return {
             "version": self._version,
             "undo": self._undo[-1].name if self._undo else None,

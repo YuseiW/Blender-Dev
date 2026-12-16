@@ -4,10 +4,13 @@ Only uses snapshot data supplied by ManagerWindow. It does not call bpy, edit
 references, or communicate with Blender directly. Continuous Timeline updates
 and camera overlay controls belong to later phases.
 """
+from collections import OrderedDict
 from pathlib import Path
+from stat import S_ISREG
+from time import monotonic
 
 from PySide6.QtCore import Qt, QSize, Signal, QRectF, QSignalBlocker, QTimer
-from PySide6.QtGui import QPixmap, QIcon, QColor, QBrush
+from PySide6.QtGui import QPixmap, QImageReader, QIcon, QColor, QBrush
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QSplitter, QFrame, QLabel,
     QPushButton, QListWidget, QListWidgetItem, QPlainTextEdit,
@@ -25,27 +28,19 @@ CATEGORY_COLORS = {
     "LAYOUT": "#4c95fa",
     "STORYBOARD": "#54a640",
 }
+PREVIEW_CACHE_BYTES = 16 * 1024 * 1024
+PREVIEW_CACHE_ENTRIES = 8
+PREVIEW_FILE_CHECK_INTERVAL = 0.5
 
 
-def reference_at_current_frame(state):
-    """Return (active_cut, current_ref, image_asset, category_refs)."""
-    if not state:
-        return None, None, None, []
-    cuts = state.get("cuts", [])
-    idx = state.get("active_cut_index", -1)
-    if not isinstance(idx, int) or not 0 <= idx < len(cuts):
-        return None, None, None, []
-    cut = cuts[idx]
-    refs = cut.get("categories", {}).get(state.get("active_category"), [])
-    frame = state.get("frame", -1)
-    current = next((r for r in refs if r["start"] <= frame <= r["end"]), None)
-    asset = None
-    if current:
-        asset = next(
-            (a for a in state.get("images", []) if a["uid"] == current["image_id"]),
-            None,
-        )
-    return cut, current, asset, refs
+def image_file_version(filename):
+    try:
+        stat = Path(filename).stat() if filename else None
+    except OSError:
+        return None
+    if stat is None or not S_ISREG(stat.st_mode):
+        return None
+    return stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino
 
 
 # UI_V3_TIMELINE_VIEWER_HOLD
@@ -71,14 +66,6 @@ def select_display_frame(state, previous_frame=None, previous_scope=None, force=
     if force or state.get('auto_sync', True) or previous_frame is None or scope != previous_scope:
         return frame, scope
     return previous_frame, scope
-
-
-def pinned_reference(refs, images, uid):
-    """Resolve pinned ReferenceItem by UID, immune to timeline reordering."""
-    reference = next((r for r in refs if r.get('uid') == uid), None) if uid else None
-    asset = next((a for a in images if reference and
-                  a.get('uid') == reference.get('image_id')), None)
-    return reference, asset
 
 
 def next_zoom_scale(current, wheel_delta, minimum=0.01, maximum=32.0):
@@ -113,6 +100,8 @@ class ImageCanvas(QGraphicsView):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._original = QPixmap()
+        self._cache = OrderedDict()
+        self._cache_bytes = 0
         self._fitted = True
         self._scene = QGraphicsScene(self)
         self._pixmap_item = QGraphicsPixmapItem()
@@ -143,9 +132,33 @@ class ImageCanvas(QGraphicsView):
         self.centerOn(0, 0)
         self.zoomChanged.emit(1.0)
 
-    def show_file(self, filename):
-        path = Path(filename) if filename else None
-        image = QPixmap(str(path)) if path and path.is_file() else QPixmap()
+    def clear_image_cache(self):
+        self._cache.clear()
+        self._cache_bytes = 0
+
+    def _load_image(self, filename, version):
+        previous = self._cache.pop(filename, None)
+        if previous is not None:
+            self._cache_bytes -= previous[2]
+            if previous[0] == version:
+                self._cache[filename] = previous
+                self._cache_bytes += previous[2]
+                return previous[1]
+        if version is None:
+            return QPixmap()
+        image = QPixmap.fromImage(QImageReader(filename).read())
+        size = image.width() * image.height() * ((image.depth() + 7) // 8)
+        if not image.isNull() and size <= PREVIEW_CACHE_BYTES:
+            while (self._cache_bytes + size > PREVIEW_CACHE_BYTES
+                   or len(self._cache) >= PREVIEW_CACHE_ENTRIES):
+                _, (_, _, evicted_size) = self._cache.popitem(last=False)
+                self._cache_bytes -= evicted_size
+            self._cache[filename] = (version, image, size)
+            self._cache_bytes += size
+        return image
+
+    def show_file(self, filename, version):
+        image = self._load_image(filename, version)
         self._original = image
         self._pixmap_item.setPixmap(image)
         if image.isNull():
@@ -212,6 +225,14 @@ class ViewerPage(QWidget):
         super().__init__(parent)
         self._snapshot = None
         self._preview_path = None
+        self._preview_version = None
+        self._next_preview_check = 0.0
+        self._catalog_images = None
+        self._catalog_cuts = None
+        self._list_context = None
+        self._image_lookup = {}
+        self._cut_names = []
+        self._reference_rows = {}
         self._list_signature = None
         self._highlight_uid = None
         self._held_frame = None
@@ -388,43 +409,97 @@ class ViewerPage(QWidget):
             if thumb_path and Path(thumb_path).is_file():
                 entry.setIcon(QIcon(thumb_path))
             entry.setSizeHint(QSize(170, 82))
+            entry.setBackground(QBrush(QColor("#222432")))
+            entry.setForeground(QBrush(QColor("#ccd1db")))
             self.references.addItem(entry)
 
-    def _highlight_current(self, refs, current_uid, category, scroll=False):
+    def _highlight_current(self, current_uid, category):
+        if current_uid == self._highlight_uid:
+            return
         active_color = CATEGORY_COLORS.get(category, "#4c95fa")
-        for i, ref in enumerate(refs):
-            item = self.references.item(i)
-            if item is None:
+        for uid in (self._highlight_uid, current_uid):
+            row = self._reference_rows.get(uid)
+            if row is None:
                 continue
-            active = ref.get("uid") == current_uid and current_uid is not None
+            item = self.references.item(row)
+            active = uid == current_uid
             item.setBackground(QBrush(QColor(active_color if active else "#222432")))
             item.setForeground(QBrush(QColor("#11131a" if active else "#ccd1db")))
-            if active and scroll:
+            if active:
                 self.references.scrollToItem(item)
         self._highlight_uid = current_uid
 
+    def refresh_preview_file(self, *, path_changed=False, check_now=False):
+        now = monotonic()
+        if now < self._next_preview_check and not (path_changed or check_now):
+            return
+        self._next_preview_check = now + PREVIEW_FILE_CHECK_INTERVAL
+        version = image_file_version(self._preview_path)
+        retry = check_now and version is not None and self.preview._original.isNull()
+        if path_changed or version != self._preview_version or retry:
+            self._preview_version = version
+            self.preview.show_file(self._preview_path, version)
+
     def set_snapshot(self, state):
+        previous = self._snapshot or {}
         self._snapshot = state
+        state_data = state or {}
+        if state_data.get("project_token") != previous.get("project_token"):
+            self.preview.clear_image_cache()
+            self._preview_path = None
+        images = state_data.get("images", ())
+        cuts = state_data.get("cuts", ())
+        catalog_changed = images is not self._catalog_images or cuts is not self._catalog_cuts
+        if images is not self._catalog_images:
+            self._catalog_images = images
+            self._image_lookup = {asset["uid"]: asset for asset in images}
+        selected_cut = state_data.get("active_cut_index", -1)
+        if not isinstance(selected_cut, int) or not 0 <= selected_cut < len(cuts):
+            selected_cut = -1
+        if cuts is not self._catalog_cuts:
+            self._catalog_cuts = cuts
+            cut_names = [(cut.get("name", "Cut"), cut.get("uid")) for cut in cuts]
+            if cut_names != self._cut_names:
+                self._cut_names = cut_names
+                with QSignalBlocker(self.cut_combo):
+                    self.cut_combo.clear()
+                    for name, uid in cut_names:
+                        self.cut_combo.addItem(name, uid)
+        if self.cut_combo.currentIndex() != selected_cut:
+            with QSignalBlocker(self.cut_combo):
+                self.cut_combo.setCurrentIndex(selected_cut)
+
         previous_scope = self._held_scope
         forced = self._force_refresh
         self._held_frame, self._held_scope = select_display_frame(
             state, self._held_frame, self._held_scope, forced
         )
         self._force_refresh = False
-        display_state = dict(state, frame=self._held_frame) if state else None
-        cut, current, asset, refs = reference_at_current_frame(display_state)
+        cut = cuts[selected_cut] if selected_cut >= 0 else None
+        cat = state_data.get("active_category")
+        refs = cut.get("categories", {}).get(cat, ()) if cut else ()
+        context = selected_cut, cat
+        if catalog_changed or self._list_context != context:
+            self._list_context = context
+            signature = reference_list_signature(cut, cat, refs, self._image_lookup)
+            if signature != self._list_signature:
+                self._rebuild_list(refs, self._image_lookup)
+                self._reference_rows = {ref["uid"]: row for row, ref in enumerate(refs)}
+                self._list_signature = signature
+                self._highlight_uid = None
         # Hold the reference UID, not just the old frame. Reordering or
         # duration edits must not silently switch the pinned image.
         locked = bool(state and not state.get('auto_sync', True)
                       and previous_scope == self._held_scope and not forced)
-        if state and 'display_reference_uid' in state:
-            current, asset = pinned_reference(
-                refs, state.get('images', []), state['display_reference_uid'])
-            self._held_uid = current.get('uid') if current else None
-        elif locked:
-            current, asset = pinned_reference(refs, state.get('images', []), self._held_uid)
+        if 'display_reference_uid' in state_data or locked:
+            uid = state_data.get('display_reference_uid', self._held_uid)
+            row = self._reference_rows.get(uid)
+            current = refs[row] if row is not None else None
         else:
-            self._held_uid = current.get('uid') if current else None
+            current = next((ref for ref in refs if ref["start"] <= self._held_frame <= ref["end"]), None)
+        current_uid = current.get("uid") if current else None
+        self._held_uid = current_uid
+        asset = self._image_lookup.get(current["image_id"]) if current else None
         if not state:
             self.frame_label.setText("Blenderへの接続待ち…")
         else:
@@ -434,19 +509,9 @@ class ViewerPage(QWidget):
                 f" / Frame {state.get('frame', 0)}"
                 + (f" / 固定表示 {self._held_frame}f" if not state.get('auto_sync', True) else "")
             )
-        # Block selection signals during incoming Blender state updates.
-        with QSignalBlocker(self.cut_combo):
-            self.cut_combo.clear()
-            for cut_info in (state.get("cuts", []) if state else []):
-                self.cut_combo.addItem(cut_info.get("name", "Cut"), cut_info.get("uid"))
-            selected_cut = state.get("active_cut_index", -1) if state else -1
-            if not isinstance(selected_cut, int) or not 0 <= selected_cut < self.cut_combo.count():
-                selected_cut = -1
-            self.cut_combo.setCurrentIndex(selected_cut)
         connected = state is not None
         for control in (self.cut_combo, self.sync_toggle, self.overlay_toggle, self.opacity_slider):
             control.setEnabled(connected)
-        cat = state.get("active_category") if state else None
         for key, button in self.category_buttons.items():
             button.setChecked(key == cat)
             button.setEnabled(connected)
@@ -466,17 +531,7 @@ class ViewerPage(QWidget):
             with QSignalBlocker(self.opacity_slider):
                 self.opacity_slider.setValue(opacity_percent)
             self.opacity_value.setText(f"{opacity_percent}%")
-        image_lookup = {a["uid"]: a for a in state.get("images", [])} if state else {}
-        signature = reference_list_signature(cut, cat, refs, image_lookup)
-        rebuilt = signature != self._list_signature
-        if rebuilt:
-            self._rebuild_list(refs, image_lookup)
-            self._list_signature = signature
-        current_uid = current.get("uid") if current else None
-        self._highlight_current(
-            refs, current_uid, cat,
-            scroll=rebuilt or current_uid != self._highlight_uid,
-        )
+        self._highlight_current(current_uid, cat)
 
         if current:
             note = current.get("instruction", "")
@@ -487,11 +542,10 @@ class ViewerPage(QWidget):
                 f"  /  {current['start']}–{current['end']}f"
             )
         else:
-            self.instruction.clear()
+            if self.instruction.toPlainText():
+                self.instruction.clear()
             self.preview_info.setText("現在フレームに登録資料はありません" if connected else "")
         filename = asset.get("path", "") if asset else ""
-        # Keep zoom/pan on snapshot updates of the same image. Retry a missing
-        # image in case the file was restored since the last refresh.
-        if filename != self._preview_path or self.preview._original.isNull():
-            self._preview_path = filename
-            self.preview.show_file(filename)
+        path_changed = filename != self._preview_path
+        self._preview_path = filename
+        self.refresh_preview_file(path_changed=path_changed, check_now=forced)

@@ -11,6 +11,7 @@ class FakeImage(dict):
         self.filepath = path
         self.name = ''
         self.users = 0
+        self.size = (4, 4)
 
 class FakeImageStore(list):
     def __init__(self):

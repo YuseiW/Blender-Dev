@@ -106,15 +106,19 @@ def add_image_asset(project, filepath):
     # Blenderへ画像ロード
     # --------------------------------
 
+    image_count = len(bpy.data.images)
     try:
-
-        bpy.data.images.load(
+        loaded = bpy.data.images.load(
             filepath,
             check_existing=True
         )
-
+        if not all(loaded.size):
+            # Blender can return an Image for unreadable pixels. Only a new,
+            # unused datablock created by this import may be discarded.
+            if len(bpy.data.images) > image_count and loaded.users == 0:
+                bpy.data.images.remove(loaded)
+            return None, "LOAD_ERROR"
     except RuntimeError:
-
         return None, "LOAD_ERROR"
 
     # --------------------------------

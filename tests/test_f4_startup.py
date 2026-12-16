@@ -26,7 +26,9 @@ def test_startup():
     calls = []
     scope = dict(Path=Path, time=NS(monotonic=lambda: 100), super=lambda: NS(__init__=lambda: None),
                  QTimer=lambda parent: NS(timeout=NS(connect=lambda _: None),
+                                          setTimerType=lambda _: None,
                                           start=lambda _: calls.append('poller started')),
+                 Qt=NS(TimerType=NS(PreciseTimer=object())), LIVE_INTERVAL_MS=40,
                  STYLE='', demo_data=lambda: {'project': 'Demo'})
     init, = functions(QT, ['__init__'], scope, 'ManagerWindow')
 
@@ -47,18 +49,20 @@ def test_startup():
     demo = make_window()
     init(demo, demo=True)
     assert demo.state == {'project': 'Demo'}
-    assert calls == ['Manager constructed', 'pages constructed', 'rendered', 'poller started']
+    assert calls == ['Manager constructed', 'pages constructed', 'rendered']
 
 
 def test_connection_gates():
     requests = []
-    scope = dict(time=NS(monotonic=lambda: 100), uuid4=uuid4,
+    scope = dict(time=NS(monotonic=lambda: 100), uuid4=uuid4, LIVE_SCHEMA=2,
+                 QApplication=NS(activeModalWidget=lambda: None),
                  write_json_atomic=lambda path, data: requests.append(data))
     command, fallback, set_page = functions(QT,
         ['command', '_poll_viewer_snapshot_fallback', '_set_page'], scope, 'ManagerWindow')
     manager, viewer = object(), object()
     page = [viewer]
     ui = NS(demo=False, session_dir=Path('session'), state=None, pending=None,
+            _live_needs_snapshot=False, _live_schema=None,
             _blocked_project_change=False, _manager_page=manager, _viewer_page=viewer,
             _pages=NS(currentWidget=lambda: page[0], setCurrentWidget=lambda value: page.__setitem__(0, value)),
             _editor_update_for_save=lambda: None, _set_status=lambda *_: None,

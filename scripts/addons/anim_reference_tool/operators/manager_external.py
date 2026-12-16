@@ -3,13 +3,13 @@
 Blender data is touched ONLY in the Blender main-thread timer callback.
 The Qt application is a separate Python process with no bpy imports.
 """
-import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
+from time import monotonic
 
 import bpy
 from bpy.app.handlers import persistent
@@ -17,13 +17,13 @@ from bpy.app.handlers import persistent
 from ..core import project_context
 from ..core.project_context import get_active_project, project_token, renew_project_token
 
-from ..ipc.manager_ipc import read_json, write_json_atomic
+from ..ipc.manager_ipc import LIVE_INTERVAL_MS, LIVE_SCHEMA, read_json, split_live_state, write_json_atomic
 from ..managers.image_manager import ImageAssetsInUseError, add_image_asset, remove_image_assets
 from ..managers.reference_manager import (
     add_reference, add_references, get_reference_collection, move_reference, remove_reference,
 )
 from ..managers.cut_manager import add_cut, remove_cut
-from ..storage.project_io import load_project, project_is_dirty, project_revision, save_project
+from ..storage.project_io import capture_materials, load_project, project_is_dirty, project_revision, save_project
 from ..managers.timeline_manager import display_reference
 from ..managers import camera_overlay_manager
 from ..managers.history_manager import history
@@ -32,9 +32,15 @@ from ..managers.history_manager import history
 _process = None
 _session_dir = None
 _last_live_signature = None
+_last_live_structure = None
 _last_live_error = None
 _snapshot_version = 0
 _last_snapshot = None
+_structure_version = 0
+_catalog_cache = None
+_pending_reply = None
+_last_reply_error = None
+CATALOG_AUDIT_INTERVAL = 0.25
 
 
 def _python_commands():
@@ -84,10 +90,7 @@ def _active_cut(project):
     return project.cuts[index]
 
 
-def _snapshot():
-    global _snapshot_version, _last_snapshot
-    _, scene = _current_window_and_scene()
-    project = get_active_project()
+def _build_catalog(project):
     used = {asset.uid: set() for asset in project.images}
     cuts = []
     labels = {
@@ -131,29 +134,66 @@ def _snapshot():
             "path": path,
             "categories": sorted(used.get(asset.uid, set())),
         })
-    display_frame, reference, _ = display_reference(project, scene)
     revision = project_revision(project)
-    state = {
-        "project_token": project_token(),
-        "history": history.state(project),
+    return {
+        "project": project.project_name,
+        "project_filepath": project.project_filepath,
         "project_revision": revision,
         "project_dirty": project_is_dirty(project, revision),
         "fps": project.fps,
+        "cuts": cuts,
+        "images": images,
+    }
+
+
+def _snapshot(*, audit=True, project=None, scene=None):
+    global _snapshot_version, _last_snapshot, _structure_version, _catalog_cache
+    if scene is None:
+        _, scene = _current_window_and_scene()
+    if project is None:
+        project = get_active_project()
+    token = project_token()
+    scene_token = str(scene.as_pointer()) if hasattr(scene, "as_pointer") else scene.name
+    owner = getattr(project, "id_data", None)
+    context = (token, getattr(owner, "session_uid", None),
+               getattr(bpy.data, "filepath", ""), project.project_filepath,
+               getattr(project, "json_baseline", ""))
+    timeline = scene_token, scene.frame_current
+    now = monotonic()
+    cache = _catalog_cache
+    new_context = cache is None or cache["context"] != context
+    # Explicit responses audit immediately. Check raw RNA values on playback
+    # and at rest as well, since not every Blender edit passes through the IPC.
+    if (audit or new_context or timeline != cache["timeline"]
+            or history.version != cache["history_version"]
+            or now - cache["checked_at"] >= CATALOG_AUDIT_INTERVAL):
+        materials = capture_materials(project)
+        history_state = history.state(project, materials)
+        if new_context or materials != cache["materials"]:
+            catalog = dict(_build_catalog(project), structure_version=_structure_version + 1)
+            _structure_version += 1
+        else:
+            catalog = cache["catalog"]
+        cache = _catalog_cache = {
+            "context": context, "timeline": timeline, "checked_at": now,
+            "history_version": history_state["version"], "history": history_state,
+            "materials": materials, "catalog": catalog,
+        }
+    display_frame, reference, _ = display_reference(project, scene)
+    state = {
+        **cache["catalog"],
+        "project_token": token,
+        "history": cache["history"],
         "display_frame": display_frame,
         "display_reference_uid": reference.uid if reference is not None else None,
         "scene": scene.name,
-        "scene_token": str(scene.as_pointer()) if hasattr(scene, "as_pointer") else scene.name,
+        "scene_token": scene_token,
         "frame": scene.frame_current,
-        "project": project.project_name,
-        # UI_BRIDGE_SAVE_REORDER_V1
-        "project_filepath": project.project_filepath,
         "auto_sync": project.auto_sync,
         "overlay_enabled": project.overlay_enabled,  # UI_V4_CAMERA_OVERLAY
         "overlay_opacity": project.overlay_opacity,
         "active_category": project.active_category,
         "active_cut_index": project.active_cut_index,
-        "cuts": cuts,
-        "images": images,
     }
 
     if state != _last_snapshot:
@@ -258,7 +298,10 @@ def _dispatch_request(action, args, project, scene):
         if not isinstance(enabled, bool):
             raise ValueError("自動同期はON/OFFで指定してください")
         display_reference(project, scene)
+        resume = enabled and not project.auto_sync
         project.auto_sync = enabled
+        if resume:
+            display_reference(project, scene, explicit=True)
         message = "自動同期をONにしました" if enabled else "自動同期をOFFにしました"
     elif action == "set_overlay_enabled":
         enabled = args.get('enabled')
@@ -318,6 +361,8 @@ def _dispatch_request(action, args, project, scene):
             f"画像追加 {counts['ADDED']}枚 / 重複 {counts['DUPLICATE']}枚"
             f" / 失敗 {counts['FAILED']}枚"
         )
+        if counts["FAILED"] == len(paths):
+            return {"ok": False, "message": message}
     elif action == "remove_images":
         uids = args.get("uids")
         try:
@@ -462,21 +507,25 @@ def _publish_viewer_state(root):
     This independent, atomic file doesn't occupy Qt's command slot and does
     not trigger redraws of the Manager editor while a Viewer is visible.
     """
-    global _last_live_signature, _last_live_error
+    global _last_live_signature, _last_live_structure, _last_live_error
     try:
+        _, scene = _current_window_and_scene()
+        project = get_active_project()
         # Also update the camera overlay while Qt is running; no bpy on Qt.
         try:
-            _, scene = _current_window_and_scene()
-            camera_overlay_manager.sync_overlay(get_active_project(), scene)
+            camera_overlay_manager.sync_overlay(project, scene)
         except Exception as overlay_error:
             # A camera/asset problem must not stop Timeline state publishing.
             print('[AnimRef][Overlay] Warning:', overlay_error)
-        state = _snapshot()
-        signature = json.dumps(state, sort_keys=True, ensure_ascii=False,
-                               separators=(',', ':'))
+        state = _snapshot(audit=False, project=project, scene=scene)
+        signature = state["state_version"]
         if signature != _last_live_signature:
-            write_json_atomic(Path(root) / 'state' / 'latest.json',
-                              {'schema': 1, 'state': state})
+            catalog, live = split_live_state(state)
+            directory = Path(root) / 'state'
+            if state["structure_version"] != _last_live_structure:
+                write_json_atomic(directory / 'catalog.json', {'schema': LIVE_SCHEMA, 'state': catalog})
+                _last_live_structure = state["structure_version"]
+            write_json_atomic(directory / 'latest.json', {'schema': LIVE_SCHEMA, 'state': live})
             _last_live_signature = signature
         _last_live_error = None
     except Exception as exc:
@@ -486,39 +535,77 @@ def _publish_viewer_state(root):
             _last_live_error = error
 
 
+def _flush_reply(root):
+    global _pending_reply
+    request_path, response = _pending_reply
+    if response is not None:
+        destination = root / "responses" / request_path.name
+        try:
+            write_json_atomic(destination, response)
+        except (TypeError, ValueError) as error:
+            print("[AnimRef][Qt Manager] Invalid reply:", error)
+            response = {"ok": False, "message": "操作結果を送信できませんでした。現在のProjectを確認してください。"}
+            _pending_reply = (request_path, response)
+            write_json_atomic(destination, response)
+        # When unlink fails, retry cleanup without reapplying the request or
+        # rewriting a response Qt may already have consumed.
+        _pending_reply = (request_path, None)
+    request_path.unlink(missing_ok=True)
+    _pending_reply = None
+
+
 def _pump():
-    global _process, _session_dir
+    global _pending_reply, _last_reply_error
     if _process is None or _session_dir is None or _process.poll() is not None:
         _cleanup()
         return None
     root = Path(_session_dir)
-    for req_file in sorted((root / "requests").glob("*.json"))[:16]:
-        request_id = req_file.stem
-        try:
-            request = read_json(req_file)
-            if request.get("id") != request_id:
-                raise ValueError("Request ID mismatch")
-            response = _process_request(request)
-        except Exception as exc:
-            response = {"ok": False, "message": str(exc)}
-            print("[AnimRef][Qt Manager]", exc)
-        try:
-            write_json_atomic(root / "responses" / (request_id + ".json"), response)
-        finally:
-            req_file.unlink(missing_ok=True)
+    try:
+        if _pending_reply is not None:
+            _flush_reply(root)
+        for req_file in sorted((root / "requests").glob("*.json"))[:16]:
+            try:
+                request = read_json(req_file)
+            except FileNotFoundError:
+                continue
+            except ValueError as exc:
+                response = {"ok": False, "message": str(exc)}
+                print("[AnimRef][Qt Manager]", exc)
+            else:
+                try:
+                    if not isinstance(request, dict) or request.get("id") != req_file.stem:
+                        raise ValueError("Request ID mismatch")
+                    response = _process_request(request)
+                except Exception as exc:
+                    response = {"ok": False, "message": str(exc)}
+                    print("[AnimRef][Qt Manager]", exc)
+            _pending_reply = (req_file, response)
+            _flush_reply(root)
+        _last_reply_error = None
+    except OSError as exc:
+        error = str(exc)
+        if error != _last_reply_error:
+            print("[AnimRef][Qt Manager] IPC retry:", error)
+            _last_reply_error = error
     _publish_viewer_state(root)
-    return 0.25
+    return LIVE_INTERVAL_MS / 1000
 
 
 def _cleanup():
     global _process, _session_dir
-    global _last_live_signature, _last_live_error
+    global _last_live_signature, _last_live_structure, _last_live_error, _catalog_cache, _last_snapshot
+    global _pending_reply, _last_reply_error
     try:
         if _process is not None or _session_dir is not None:
             camera_overlay_manager.end_session()
     finally:
         _last_live_signature = None
+        _last_live_structure = None
+        _last_snapshot = None
+        _catalog_cache = None
         _last_live_error = None
+        _pending_reply = None
+        _last_reply_error = None
         _process = None
         project_context.source_window_pointer = None
         if _session_dir is not None:
@@ -529,9 +616,16 @@ def _cleanup():
 def _stop():
     if bpy.app.timers.is_registered(_pump):
         bpy.app.timers.unregister(_pump)
-    if _process is not None and _process.poll() is None:
-        _process.terminate()
-    _cleanup()
+    try:
+        if _process is not None and _process.poll() is None:
+            _process.terminate()
+            try:
+                _process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                _process.kill()
+                _process.wait(timeout=1)
+    finally:
+        _cleanup()
 
 
 class ANIMREF_OT_OpenExternalManager(bpy.types.Operator):
@@ -570,7 +664,7 @@ class ANIMREF_OT_OpenExternalManager(bpy.types.Operator):
                     stdout=log,
                     stderr=subprocess.STDOUT,
                 )
-            bpy.app.timers.register(_pump, first_interval=0.2)
+            bpy.app.timers.register(_pump, first_interval=LIVE_INTERVAL_MS / 1000)
         except Exception as exc:
             self.report({'ERROR'}, str(exc))
             _stop()
@@ -595,7 +689,14 @@ def _after_load(_):
 
 
 @persistent
+def _before_exit(*_):
+    _stop()
+
+
+@persistent
 def _after_native_history(_):
+    global _catalog_cache
+    _catalog_cache = None
     history.invalidate_external("Blender本体で元に戻す・やり直しが実行されたため、AnimRefの編集履歴を初期化しました。")
 
 
@@ -604,6 +705,7 @@ def register():
     bpy.app.handlers.redo_post.append(_after_native_history)
     bpy.app.handlers.load_pre.append(_before_load)
     bpy.app.handlers.load_post.append(_after_load)
+    bpy.app.handlers.exit_pre.append(_before_exit)
     bpy.utils.register_class(ANIMREF_OT_OpenExternalManager)
 
 
@@ -612,6 +714,7 @@ def unregister():
     bpy.utils.unregister_class(ANIMREF_OT_OpenExternalManager)
     bpy.app.handlers.load_pre.remove(_before_load)
     bpy.app.handlers.load_post.remove(_after_load)
+    bpy.app.handlers.exit_pre.remove(_before_exit)
     bpy.app.handlers.undo_post.remove(_after_native_history)
     bpy.app.handlers.redo_post.remove(_after_native_history)
     history.clear()

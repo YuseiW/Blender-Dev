@@ -5,6 +5,7 @@ slots and images are never edited or deleted. The selected camera must be in
 Camera View for its background to be visible (Numpad 0).
 """
 from pathlib import Path
+from stat import S_ISREG
 
 import bpy
 from ..core.project_context import find_project_store, project_token
@@ -51,6 +52,8 @@ def _any_animref_slot(camera):
 
 def _remove_animref_slot(camera, slot):
     image = slot.image
+    # Removing a background slot alone leaves an Image user in Blender 5.2.
+    slot.image = None
     camera.background_images.remove(slot)
     if image is not None and image.users == 0:
         bpy.data.images.remove(image)
@@ -111,13 +114,20 @@ def sync_overlay(project, scene):
         _retire_foreign_slots(camera, None)
         return 'NO_ASSET'
     path = Path(bpy.path.abspath(asset.filepath)).expanduser()
-    if not path.is_file():
+    try:
+        stat = path.stat()
+    except OSError:
+        stat = None
+    if stat is None or not S_ISREG(stat.st_mode):
         _retire_foreign_slots(camera, None)
         return 'MISSING_FILE'
+    file_version = (str(path), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino)
 
-    # Avoid loading a new Blender Image datablock for every Timeline tick.
-    if (old and old.get('ref_uid') == ref.uid
-            and old.get('path') == str(path) and _any_owned(camera, token)):
+    if old and old.get('file_version') == file_version and old.get('unreadable'):
+        _RUNTIME[key] = old
+        return 'LOAD_ERROR'
+    # Different references can use the same source image.
+    if old and old.get('file_version') == file_version and _any_owned(camera, token):
         _RUNTIME[key] = old
         for slot in camera.background_images:
             if _owned(slot, token) and abs(slot.alpha - project.overlay_opacity) > 1e-6:
@@ -125,15 +135,24 @@ def sync_overlay(project, scene):
                 _redraw()
         return 'OK'
 
-    image = None
-    slot = None
-    saved_visibility = False
     try:
         # A separate Image datablock is vital: never tag/delete a user image.
         image = bpy.data.images.load(str(path), check_existing=False)
-        if image is None:
-            raise RuntimeError("画像を読み込めません")
-        # Do not inspect image.has_data; Blender loads pixel buffers lazily.
+    except RuntimeError:
+        image = None
+    if image is None:
+        _retire_foreign_slots(camera, None)
+        return 'LOAD_ERROR'
+    if not all(image.size):
+        if image.users == 0:
+            bpy.data.images.remove(image)
+        _retire_foreign_slots(camera, None)
+        _RUNTIME[key] = {'file_version': file_version, 'unreadable': True}
+        return 'LOAD_ERROR'
+
+    slot = None
+    saved_visibility = False
+    try:
         image[OWNER_KEY] = token
         image.name = f"AnimRef Overlay | {path.name}"
         if OLD_VISIBILITY_KEY not in camera and not _any_owned(camera, token):
@@ -151,12 +170,15 @@ def sync_overlay(project, scene):
         for previous in list(camera.background_images):
             if previous.as_pointer() != slot.as_pointer() and _owned(previous, token):
                 _remove_animref_slot(camera, previous)
-        _RUNTIME[key] = {'ref_uid': ref.uid, 'path': str(path)}
+        _RUNTIME[key] = {'file_version': file_version}
         _redraw()
         return 'OK'
     except Exception:
         if slot is not None:
-            camera.background_images.remove(slot)
+            assigned = slot.image is not None
+            _remove_animref_slot(camera, slot)
+            if assigned:
+                image = None
         if image is not None and image.users == 0:
             bpy.data.images.remove(image)
         if saved_visibility and OLD_VISIBILITY_KEY in camera:

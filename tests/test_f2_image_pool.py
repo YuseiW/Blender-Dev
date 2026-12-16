@@ -33,6 +33,12 @@ def make_cut():
               active_storyboard_index=0, active_layout_index=0, active_keyframe_index=0)
 
 
+class ImageStore(dict):
+    def load(self, path, check_existing):
+        assert check_existing
+        return self.setdefault(path, NS(size=(4, 4)))
+
+
 def load_bridge():
     # Load the actual Project context, image/reference managers and JSON codec.
     addon = ModuleType('anim_reference_tool')
@@ -45,8 +51,8 @@ def load_bridge():
     bpy.app = app
     bpy.types = NS(Operator=object)
     bpy.path = NS(abspath=lambda path: path)
-    image_store = {}
-    bpy.data = NS(images=NS(load=lambda path, check_existing: image_store.setdefault(path, object())))
+    image_store = ImageStore()
+    bpy.data = NS(images=image_store)
     sys.modules.update({'anim_reference_tool': addon, 'bpy': bpy, 'bpy.app': app,
                         'bpy.app.handlers': handlers})
     module_name = 'anim_reference_tool.managers.camera_overlay_manager'

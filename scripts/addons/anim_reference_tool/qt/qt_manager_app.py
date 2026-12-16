@@ -26,7 +26,9 @@ _addon_root = str(Path(__file__).resolve().parents[1])
 if _addon_root not in sys.path:
     sys.path.insert(1, _addon_root)
 from core.project_defaults import DEFAULT_PROJECT_FPS, DEFAULT_PROJECT_NAME, validate_project_name
-from ipc.manager_ipc import read_json, write_json_atomic
+from ipc.manager_ipc import (
+    CATALOG_ID_FIELDS, LIVE_INTERVAL_MS, LIVE_SCHEMA, merge_live_state, read_json, write_json_atomic,
+)
 from qt_viewer_page import ViewerPage
 
 
@@ -122,6 +124,31 @@ QPushButton { background: #2b2750; border: 1px solid #4d4974; border-radius: 5px
               padding: 7px 10px; }
 QPushButton:hover { background: #403966; }
 QPushButton:pressed { background: #585080; }
+QPushButton#pageNav {
+    background: #252047; color: #e3dff2;
+    border: 1px solid #575078; border-bottom: 3px solid #575078;
+    padding: 7px 14px; font-weight: 600;
+}
+QPushButton#pageNav:hover:enabled { background: #3a325f; }
+QPushButton#pageNav:pressed:enabled { background: #30274f; }
+QPushButton#pageNav:checked {
+    background: #514080; color: #ffffff;
+    border-color: #9383c9; border-bottom-color: #eee5ff;
+}
+QPushButton#pageNav:checked:hover:enabled { background: #604b94; }
+QPushButton#pageNav:checked:pressed:enabled { background: #413265; }
+QPushButton#pageNav:focus:enabled {
+    border-top-color: #ffe5a6;
+    border-left-color: #ffe5a6;
+    border-right-color: #ffe5a6;
+}
+QPushButton#pageNav:disabled {
+    background: #19162c; color: #9e98b2; border-color: #413a57;
+}
+QPushButton#pageNav:checked:disabled {
+    background: #382d59; color: #dad2eb;
+    border-color: #73639b; border-bottom-color: #ccbaf0;
+}
 QPushButton#primary { background: #2a5b45; border: 1px solid #488b6b; }
 QPushButton#primary:hover { background: #327958; }
 QPushButton#storyboard { background: #245d22; border: 0px; }
@@ -422,11 +449,10 @@ def manager_data_key(state):
     """Ignore playback-only changes when deciding to redraw Manager widgets."""
     if not state:
         return None
-    return json.dumps({k: v for k, v in state.items()
-                       if k not in ('scene', 'scene_token', 'frame', 'display_frame', 'display_reference_uid',
-                                    'state_version', 'project_revision', 'project_dirty', 'history',
-                                    'auto_sync', 'overlay_enabled', 'overlay_opacity')},
-                      ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+    return {k: v for k, v in state.items()
+            if k not in ('scene', 'scene_token', 'frame', 'display_frame', 'display_reference_uid',
+                         'state_version', 'structure_version', 'project_revision', 'project_dirty',
+                         'history', 'auto_sync', 'overlay_enabled', 'overlay_opacity')}
 
 
 def _list_scroll_position(view):
@@ -460,13 +486,20 @@ def _restore_list_scroll(view, position):
     view.horizontalScrollBar().setValue(x)
 
 
+class PageNavigationButton(QPushButton):
+    def nextCheckState(self):
+        """Activation requests a page change. The stack sets the checked state."""
+
+
 class ManagerWindow(QMainWindow):
     def __init__(self, session_dir=None, demo=False):
         super().__init__()
         self.session_dir = Path(session_dir) if session_dir else None
         self.demo = demo
         self.state = None
-        self._live_mtime_ns = None
+        self._live_file_version = None
+        self._live_schema = None
+        self._live_needs_snapshot = False
         self._last_live_state_at = 0.0
         self._last_viewer_probe_at = 0.0
         self._viewer_probe_pending = False
@@ -502,6 +535,7 @@ class ManagerWindow(QMainWindow):
         self._setup_page_switcher()
         self._setup_history_shortcuts()
         self.poller = QTimer(self)
+        self.poller.setTimerType(Qt.TimerType.PreciseTimer)
         self.poller.timeout.connect(self._poll)
         if self.demo:
             self.state = demo_data()
@@ -510,7 +544,7 @@ class ManagerWindow(QMainWindow):
         else:
             self._manager_page.setEnabled(False)
             self.command("snapshot")
-        self.poller.start(180)
+            self.poller.start(LIVE_INTERVAL_MS)
 
     def _setup_ui(self):
         root = QWidget()
@@ -686,9 +720,10 @@ class ManagerWindow(QMainWindow):
         nav_layout = QHBoxLayout(navigation)
         nav_layout.setContentsMargins(16, 8, 16, 8)
         nav_layout.addWidget(QLabel("AnimRef"))
-        self.viewer_nav = QPushButton("閲覧（Viewer）")
-        self.manager_nav = QPushButton("登録・編集（Manager）")
+        self.viewer_nav = PageNavigationButton("閲覧（Viewer）")
+        self.manager_nav = PageNavigationButton("登録・編集（Manager）")
         for button in (self.viewer_nav, self.manager_nav):
+            button.setObjectName("pageNav")
             button.setCheckable(True)
             nav_layout.addWidget(button)
         nav_layout.addStretch(1)
@@ -713,8 +748,19 @@ class ManagerWindow(QMainWindow):
         self._manager_page = manager_page
         self.viewer_nav.clicked.connect(lambda: self._set_page("viewer"))
         self.manager_nav.clicked.connect(lambda: self._set_page("manager"))
+        self._pages.currentChanged.connect(self._sync_page_navigation)
         self._set_page("viewer", refresh=False)
+        self._sync_page_navigation()
         self.setWindowTitle("AnimRef — Viewer / Manager")
+
+    def _sync_page_navigation(self):
+        current = self._pages.currentWidget()
+        if current is self._viewer_page:
+            self.manager_nav.setChecked(False)
+            self.viewer_nav.setChecked(True)
+        elif current is self._manager_page:
+            self.viewer_nav.setChecked(False)
+            self.manager_nav.setChecked(True)
 
     def _setup_history_shortcuts(self):
         self._history_shortcuts = {"undo": [], "redo": []}
@@ -825,20 +871,14 @@ class ManagerWindow(QMainWindow):
                     "未保存の編集内容",
                     "表示尺・指示文の変更を先に保存してからViewerへ切り替えてください。",
                 )
-                self.manager_nav.setChecked(True)
-                self.viewer_nav.setChecked(False)
                 return
             self._pages.setCurrentWidget(self._viewer_page)
-            self.viewer_nav.setChecked(True)
-            self.manager_nav.setChecked(False)
             if self.state is not None:
                 self._viewer_page.set_snapshot(self.state)
             if refresh and self.state is not None and not self.demo and not self.pending:
                 self.command("snapshot")
         else:
             self._pages.setCurrentWidget(self._manager_page)
-            self.viewer_nav.setChecked(False)
-            self.manager_nav.setChecked(True)
             if self.state is not None and getattr(self, '_manager_needs_render', False):
                 # Restore new Blender-side changes only when data changed;
                 # Timeline ticks alone must not reset Manager scrolling.
@@ -920,6 +960,12 @@ class ManagerWindow(QMainWindow):
     def _apply_snapshot(self, incoming, allow_project_change=False):
         if self.state is not None and (
                 incoming.get('state_version', 0) < self.state.get('state_version', 0)):
+            return False
+        if (self.state is not None and 'structure_version' in self.state
+                and 'structure_version' in incoming
+                and incoming.get('state_version') == self.state.get('state_version')
+                and (incoming['structure_version'] != self.state['structure_version']
+                     or incoming.get('project_token') != self.state.get('project_token'))):
             return False
         changed = (self.state is not None and
                    self.state.get('project_token') != incoming.get('project_token'))
@@ -1037,6 +1083,8 @@ class ManagerWindow(QMainWindow):
                 self.command(action, **args)
                 return
             self._poll_live_state()
+            if self._pages.currentWidget() is self._viewer_page:
+                self._viewer_page.refresh_preview_file()
             self._poll_viewer_snapshot_fallback()
             return
         path = self.session_dir / "responses" / (self.pending + ".json")
@@ -1068,6 +1116,7 @@ class ManagerWindow(QMainWindow):
                             self._reveal_reference(data["reveal_reference_uid"])
                         if connecting:
                             self._manager_page.setEnabled(True)
+                        if connecting or was_probe:
                             # Give the live channel time to publish after the initial response.
                             self._last_live_state_at = self.last_response
                         if was_probe and self._pages.currentWidget() is self._viewer_page:
@@ -1154,14 +1203,17 @@ class ManagerWindow(QMainWindow):
 
     # UI_V3_1_VIEWER_POLL_FALLBACK
     def _poll_viewer_snapshot_fallback(self):
-        """Request a fresh Blender snapshot if the live notification is stalled.
+        """Request a complete snapshot if the live channel cannot be used.
 
-        Keeps compatibility with older Blender bridge modules that only support
-        the existing request/response protocol. Only used while Viewer is visible.
-        It is intentionally silent and never redraws the Manager form.
+        Older bridges are probed while Viewer is visible. Schema 2 can
+        recover with either page open.
         """
-        if (self.demo or self.session_dir is None or self.state is None or self.pending or
-                self._pages.currentWidget() is not self._viewer_page):
+        if (self.demo or self.session_dir is None or self.pending
+                or QApplication.activeModalWidget() is not None):
+            return
+        if (not self._live_needs_snapshot and
+                (self._live_schema == LIVE_SCHEMA
+                 or self._pages.currentWidget() is not self._viewer_page or self.state is None)):
             return
         now = time.monotonic()
         if now - self._last_live_state_at < 0.9:
@@ -1183,25 +1235,62 @@ class ManagerWindow(QMainWindow):
 
     def _poll_live_state(self):
         """Apply live state without rebuilding Manager for Timeline or Scene changes."""
-        if self.session_dir is None or self.pending or self.state is None:
+        if self.session_dir is None or self.pending:
             return
         if QApplication.activeModalWidget() is not None:
             return
         path = self.session_dir / 'state' / 'latest.json'
+        file_version = None
         try:
-            mtime = path.stat().st_mtime_ns
-            if mtime == self._live_mtime_ns and not self._blocked_project_change:
+            stat = path.stat()
+            file_version = stat.st_mtime_ns, stat.st_size, stat.st_ino
+            if (file_version == self._live_file_version and self.state is not None
+                    and not self._blocked_project_change and not self._live_needs_snapshot):
                 return
             result = read_json(path)
-            new_state = result.get('state') if isinstance(result, dict) else None
-            if not isinstance(new_state, dict):
-                return
-        except (OSError, ValueError):
-            # The state file may not yet exist, or may be replaced by Blender.
+            if not isinstance(result, dict):
+                raise ValueError("Invalid live message")
+            schema, live = result.get('schema', 1), result['state']
+            if not isinstance(live, dict):
+                raise ValueError("Invalid live state")
+            if schema == LIVE_SCHEMA:
+                catalog = self.state
+                if (catalog is None or any(live.get(key) != catalog.get(key)
+                                           for key in CATALOG_ID_FIELDS)):
+                    message = read_json(path.with_name('catalog.json'))
+                    if message['schema'] != LIVE_SCHEMA:
+                        raise ValueError("Invalid live catalog schema")
+                    catalog = message['state']
+                new_state = merge_live_state(live, catalog)
+            elif schema == 1:
+                if not {"project", "scene", "frame", "images", "cuts",
+                        "active_category", "active_cut_index"}.issubset(live):
+                    raise ValueError("Incomplete live state")
+                new_state = live
+            else:
+                raise ValueError("Invalid live state schema")
+        except FileNotFoundError:
+            self._live_needs_snapshot = (self._live_needs_snapshot or self._live_schema is not None
+                                         or file_version is not None)
             return
-        self._live_mtime_ns = mtime
+        except (OSError, ValueError, KeyError, TypeError):
+            self._live_needs_snapshot = True
+            return
+        self._live_file_version = file_version
+        self._live_schema = schema
+        self._live_needs_snapshot = False
         self._last_live_state_at = time.monotonic()
-        if self._apply_snapshot(new_state) and self._pages.currentWidget() is self._viewer_page:
+        if (self.state is not None and not self._blocked_project_change
+                and new_state.get('state_version') == self.state.get('state_version')
+                and new_state.get('state_version') is not None
+                and new_state.get('structure_version') == self.state.get('structure_version')
+                and new_state.get('project_token') == self.state.get('project_token')):
+            return
+        if self._apply_snapshot(new_state):
+            self._manager_page.setEnabled(True)
+        else:
+            return
+        if self._pages.currentWidget() is self._viewer_page:
             self._viewer_page.status.setText('同期経路：ライブ通知（V-3.1）')
 
     def _current_cut(self):

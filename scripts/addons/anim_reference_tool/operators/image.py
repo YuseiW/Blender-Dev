@@ -128,6 +128,10 @@ class ANIMREF_OT_ImportImages(bpy.types.Operator):
                 f" / {failed_count}枚失敗"
             )
 
+        if failed_count and not (added_count or duplicate_count):
+            self.report({'WARNING'}, message)
+            return {'CANCELLED'}
+
         self.report(
             {'INFO'},
             message
