@@ -12,35 +12,35 @@ def load_function(path, name, scope):
     return scope[name]
 
 def main():
-    scenes = [SimpleNamespace(animref_overlay_enabled=True, animref_overlay_opacity=.4),
-              SimpleNamespace(animref_overlay_enabled=False, animref_overlay_opacity=.7)]
+    project = SimpleNamespace(overlay_enabled=True, overlay_opacity=.4)
     camera = SimpleNamespace(slots=['user', 'animref'], visibility=True)
     runtime = {1: 'cached'}
     def retire(cam, token):
         assert token is None
-        assert not any(s.animref_overlay_enabled for s in scenes)
-        cam.slots.remove('animref') if 'animref' in cam.slots else None
-    def restore(cam):
         cam.visibility = False
-    overlay = load_function(BASE/'managers/camera_overlay_manager.py', 'end_session', {
-        'bpy': SimpleNamespace(data=SimpleNamespace(scenes=scenes,cameras=[camera])),
-        '_retire_foreign_slots': retire, '_restore_visibility_if_empty': restore,
-        '_RUNTIME': runtime})
+        cam.slots.remove('animref') if 'animref' in cam.slots else None
+    overlay_path = BASE/'managers/camera_overlay_manager.py'
+    clear = load_function(overlay_path, 'clear_owned_overlays', {
+        'bpy': SimpleNamespace(data=SimpleNamespace(cameras=[camera])),
+        '_retire_foreign_slots': retire, '_RUNTIME': runtime})
+    overlay = load_function(overlay_path, 'end_session', {
+        'clear_owned_overlays': clear,
+        'find_project_store': lambda: SimpleNamespace(animref_project=project)})
     removed = []
-    scope = dict(_process=object(), _session_dir='session', _source_window_pointer=1,
+    scope = dict(_process=object(), _session_dir='session', project_context=SimpleNamespace(source_window_pointer=1),
                  _last_live_signature=1, _last_live_error=1,
                  camera_overlay_manager=SimpleNamespace(end_session=overlay),
                  shutil=SimpleNamespace(rmtree=lambda p, **kw: removed.append(p)))
     cleanup = load_function(BASE/'operators/manager_external.py', '_cleanup', scope)
     cleanup()
     assert camera.slots == ['user'] and not camera.visibility and not runtime
-    assert [s.animref_overlay_opacity for s in scenes] == [.4,.7]
-    assert not any(s.animref_overlay_enabled for s in scenes)
+    assert project.overlay_opacity == .4 and not project.overlay_enabled
     assert scope['_process'] is None and scope['_session_dir'] is None
+    assert scope['project_context'].source_window_pointer is None
     assert removed == ['session']
-    scenes[0].animref_overlay_enabled = True
-    cleanup()  # No active Qt session: do not touch scene state.
-    assert scenes[0].animref_overlay_enabled
+    project.overlay_enabled = True
+    cleanup()
+    assert project.overlay_enabled
     print('PASS: session cleanup, overlay disable, user layer preservation (mock), idle guard')
 
 if __name__ == '__main__':

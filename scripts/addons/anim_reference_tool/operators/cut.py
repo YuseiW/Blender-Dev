@@ -1,5 +1,9 @@
 import bpy
 
+from ..managers.history_manager import history
+
+from ..core.project_context import get_active_project
+
 from ..managers.cut_manager import (
     add_cut,
     remove_cut,
@@ -18,9 +22,10 @@ class ANIMREF_OT_AddCut(bpy.types.Operator):
 
     def execute(self, context):
 
-        project = context.scene.animref_project
+        project = get_active_project()
 
-        cut = add_cut(project)
+        with history.record(project, "カットを追加"):
+            cut = add_cut(project)
 
         self.report(
             {'INFO'},
@@ -42,7 +47,7 @@ class ANIMREF_OT_RemoveCut(bpy.types.Operator):
 
     def execute(self, context):
 
-        project = context.scene.animref_project
+        project = get_active_project()
 
         if len(project.cuts) == 0:
 
@@ -57,10 +62,8 @@ class ANIMREF_OT_RemoveCut(bpy.types.Operator):
 
         cut_name = project.cuts[index].name
 
-        success = remove_cut(
-            project,
-            index
-        )
+        with history.record(project, "カットを削除"):
+            success = remove_cut(project, index)
 
         if not success:
 

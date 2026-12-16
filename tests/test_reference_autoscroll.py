@@ -73,6 +73,7 @@ class FakeList:
         self._drag_hover_y = None
         self._viewport = SimpleNamespace(height=lambda: 480)
         self._scrollbar = FakeScrollBar()
+        self._show_insertion_marker = lambda y: None
     def viewport(self):
         return self._viewport
     def verticalScrollBar(self):
@@ -119,7 +120,7 @@ def check_regression_contract():
     assert 'UI1_EXPLORER_IMAGE_DROP_V1' in s
     assert 'UI_QT_SAVE_REORDER_V1' in s
     assert 'self.reorderRequested.emit(uid, insertion_index)' in s
-    assert 'self.imageDropped.emit(uid)' in s
+    assert 'self.imagesDropped.emit(payload, insertion_index)' in s
     assert 'self.filePathsDropped.emit(paths)' in s
     assert 'self.command("reorder_reference", index=src, uid=uid, to_index=dest)' in s
     assert 'self.command("save_project", **args)' in s

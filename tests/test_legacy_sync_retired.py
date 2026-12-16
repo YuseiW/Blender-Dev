@@ -20,7 +20,7 @@ def main():
     assert not any(isinstance(n, ast.ImportFrom) and n.module in {'viewer_manager','image_manager'} for n in ast.walk(tree))
     calls = []
     overlay = types.ModuleType('fake.camera_overlay_manager')
-    overlay.frame_changed = lambda scene: calls.append(scene)
+    overlay.frame_changed = lambda project, scene: calls.append(scene)
     pkg = types.ModuleType('fake'); pkg.__path__ = []
     scope = {'__package__':'fake', 'get_reference_collection':lambda c,k:c.refs, 'find_image_by_uid':lambda p,u:next((a for a in p.images if a.uid==u),None)}
     with patch.dict(sys.modules, {'fake':pkg,'fake.camera_overlay_manager':overlay}):
@@ -30,6 +30,9 @@ def main():
         cut = NS(timeline_start=10,refs=[ref])
         project = NS(cuts=[cut],active_cut_index=0,active_category='STORYBOARD',images=[asset],auto_sync=True)
         scene = NS(animref_project=project,frame_current=10)
+        scope.update(get_active_project=lambda: project, get_active_scene=lambda: scene,
+                     current_thread=lambda: 1, main_thread=lambda: 1,
+                     find_project_store=lambda: NS(animref_project=project))
         sync = scope['sync_reference_display']
         assert sync(scene)==dict(status='OK',reference=ref,image_asset=asset,frame_start=10,frame_end=17)
         scene.frame_current=17; assert sync(scene)['status']=='OK'
@@ -39,8 +42,8 @@ def main():
         project.active_cut_index=0; project.cuts=[]; assert sync(scene)['status']=='NO_CUT'
         project.cuts=[cut]
         scope['on_frame_change'](scene); assert calls==[scene]
-        project.auto_sync=False; scope['on_frame_change'](scene); assert calls==[scene]
-        scope['on_frame_change'](NS()); assert calls==[scene]
+        project.auto_sync=False; scope['on_frame_change'](scene); assert calls==[scene, scene]
+        scope['on_frame_change'](NS()); assert calls==[scene, scene]
     for rel, retired in [('operators/__init__.py','viewer'),('ui/__init__.py','viewer_panel')]:
         t=ast.parse((ADDON/rel).read_text(encoding='utf-8-sig'))
         assert not any(isinstance(n,ast.ImportFrom) and any(a.name==retired for a in n.names) for n in ast.walk(t))

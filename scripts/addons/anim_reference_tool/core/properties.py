@@ -1,5 +1,7 @@
 import bpy
 
+from .project_defaults import DEFAULT_PROJECT_FPS, DEFAULT_PROJECT_NAME
+
 from bpy.props import (
     StringProperty,
     IntProperty,
@@ -7,6 +9,7 @@ from bpy.props import (
     CollectionProperty,
     PointerProperty,
     EnumProperty,
+    FloatProperty,
 )
 
 
@@ -124,55 +127,11 @@ class ANIMREF_PG_Cut(bpy.types.PropertyGroup):
 # Display Selection Update
 # ==========================================
 
-def update_reference_selection(self, context):
-    """
-    カット・資料カテゴリ・自動同期設定が
-    変更されたときに表示を更新する。
-    """
-
-    if context is None:
-        return
-
-    scene = getattr(context, "scene", None)
-
-    if scene is None:
-        return
-
-    project = scene.animref_project
-
-    # 自動同期が無効なら何もしない
-    if not project.auto_sync:
-        return
-
-    # 別SceneのProjectを誤って更新しない
-    if self.as_pointer() != project.as_pointer():
-        return
-
-    try:
-        # 循環importを防ぐため関数内でimport
-        from ..managers.timeline_manager import (
-            sync_reference_display
-        )
-
-        sync_reference_display(scene)
-
-    except Exception as error:
-        print(
-            "[AnimRef] Selection sync error:",
-            error
-        )
-
-# ============================================================
-# Project
-# プロジェクト全体
-# ============================================================
-
-
 class ANIMREF_PG_Project(bpy.types.PropertyGroup):
 
     project_name: StringProperty(
         name="Project Name",
-        default="Untitled Project",
+        default=DEFAULT_PROJECT_NAME,
     )
 
     project_filepath: StringProperty(
@@ -181,9 +140,11 @@ class ANIMREF_PG_Project(bpy.types.PropertyGroup):
         default="",
     )
 
+    json_baseline: StringProperty(options={'HIDDEN'})
+
     fps: IntProperty(
         name="FPS",
-        default=24,
+        default=DEFAULT_PROJECT_FPS,
         min=1,
     )
 
@@ -203,7 +164,6 @@ class ANIMREF_PG_Project(bpy.types.PropertyGroup):
     active_cut_index: IntProperty(
         default=0,
         min=0,
-        update=update_reference_selection,
     )
 
     active_category: EnumProperty(
@@ -214,14 +174,19 @@ class ANIMREF_PG_Project(bpy.types.PropertyGroup):
             ('KEYFRAME', "原画", ""),
         ],
         default='STORYBOARD',
-        update=update_reference_selection,
     )
     auto_sync: BoolProperty(
         name="Auto Sync",
         description="Timelineの変更に合わせて資料を自動表示する",
         default=False,
-        update=update_reference_selection,
     )
+    overlay_enabled: BoolProperty(name="AnimRef Camera Overlay", default=False)
+    overlay_opacity: FloatProperty(
+        name="AnimRef Overlay Opacity", default=0.5, min=0.0, max=1.0,
+        subtype='FACTOR',
+    )
+
+
 # ============================================================
 # Registration
 # ============================================================
@@ -239,6 +204,9 @@ def register():
     for cls in classes:
         bpy.utils.register_class(cls)
 
+    bpy.types.Text.animref_project = PointerProperty(type=ANIMREF_PG_Project)
+    bpy.types.Scene.animref_overlay_enabled = BoolProperty(default=False)
+    bpy.types.Scene.animref_overlay_opacity = FloatProperty(default=0.5, min=0, max=1)
     bpy.types.Scene.animref_project = PointerProperty(
         type=ANIMREF_PG_Project
     )
@@ -247,6 +215,9 @@ def register():
 def unregister():
 
     del bpy.types.Scene.animref_project
+    del bpy.types.Scene.animref_overlay_enabled
+    del bpy.types.Scene.animref_overlay_opacity
+    del bpy.types.Text.animref_project
 
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)

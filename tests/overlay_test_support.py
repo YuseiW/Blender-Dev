@@ -74,7 +74,7 @@ class FakeScene(dict):
 def mock_blender():
     bpy = types.ModuleType('bpy')
     bpy.path = types.SimpleNamespace(abspath=lambda path: path)
-    bpy.data = types.SimpleNamespace(images=FakeImageStore(), cameras=[], window_managers=[], scenes=[])
+    bpy.data = types.SimpleNamespace(images=FakeImageStore(), cameras=[], window_managers=[], scenes=[], store=None)
     bpy.types = types.SimpleNamespace(Scene=type('BlenderScene', (), {}))
     props = types.ModuleType('bpy.props')
     props.BoolProperty = lambda **kw: kw
@@ -82,18 +82,29 @@ def mock_blender():
     bpy.props = props
     sys.modules['bpy'] = bpy
     sys.modules['bpy.props'] = props
-    pkg = types.ModuleType('phase_v4_fake_pkg')
-    pkg.__path__ = [str(ADDON)]
-    sys.modules[pkg.__name__] = pkg
-    timeline = types.ModuleType('phase_v4_fake_pkg.timeline_manager')
+    for name, path in [('phase_v4_fake_pkg', ADDON.parent),
+                       ('phase_v4_fake_pkg.managers', ADDON),
+                       ('phase_v4_fake_pkg.core', ADDON.parent/'core')]:
+        pkg = types.ModuleType(name)
+        pkg.__path__ = [str(path)]
+        sys.modules[name] = pkg
+    context = types.ModuleType('phase_v4_fake_pkg.core.project_context')
+    context.project_token = lambda: 'a' * 32
+    context.find_project_store = lambda: bpy.data.store
+    sys.modules[context.__name__] = context
+    timeline = types.ModuleType('phase_v4_fake_pkg.managers.timeline_manager')
     def resolve(project, cut, category, frame):
         items = cut.categories.get(category, [])
         ref = next((r for r in items if r.start <= frame <= r.end), None)
         asset = next((a for a in project.images if ref and a.uid == ref.image_id), None)
         return (ref, asset, ref.start if ref else None, ref.end if ref else None)
-    timeline.resolve_reference_at_frame = resolve
+    def display(project, scene):
+        frame = getattr(project, 'display_frame', scene.frame_current)
+        ref, asset, _, _ = resolve(project, project.cuts[0], project.active_category, frame)
+        return frame, ref, asset
+    timeline.display_reference = display
     sys.modules[timeline.__name__] = timeline
-    spec = importlib.util.spec_from_file_location('phase_v4_fake_pkg.camera_overlay_manager', ADDON/'camera_overlay_manager.py')
+    spec = importlib.util.spec_from_file_location('phase_v4_fake_pkg.managers.camera_overlay_manager', ADDON/'camera_overlay_manager.py')
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)

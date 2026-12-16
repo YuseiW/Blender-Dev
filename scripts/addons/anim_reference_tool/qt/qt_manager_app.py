@@ -11,17 +11,21 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
-from PySide6.QtCore import Qt, QSize, QTimer, Signal, QMimeData, QSignalBlocker
-from PySide6.QtGui import QIcon, QPixmap, QPainter, QColor, QPen, QDrag, QFont
+from PySide6.QtCore import (
+    Qt, QSize, QTimer, Signal, QMimeData, QSignalBlocker, QItemSelectionModel,
+)
+from PySide6.QtGui import QIcon, QPixmap, QPainter, QColor, QPen, QDrag, QFont, QShortcut, QKeySequence
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QGridLayout, QStackedWidget,
     QLabel, QPushButton, QListWidget, QListWidgetItem, QComboBox, QSpinBox,
-    QPlainTextEdit, QFileDialog, QMessageBox, QFrame, QSplitter,
+    QPlainTextEdit, QFileDialog, QMessageBox, QFrame, QSplitter, QInputDialog, QLineEdit,
+    QTextEdit, QAbstractSpinBox,
 )
 # Shared IPC lives alongside qt/; do not import the Blender addon.
 _addon_root = str(Path(__file__).resolve().parents[1])
 if _addon_root not in sys.path:
     sys.path.insert(1, _addon_root)
+from core.project_defaults import DEFAULT_PROJECT_FPS, DEFAULT_PROJECT_NAME, validate_project_name
 from ipc.manager_ipc import read_json, write_json_atomic
 from qt_viewer_page import ViewerPage
 
@@ -32,7 +36,7 @@ COLORS = {
     "KEYFRAME": "#ff686c",
 }
 CATEGORY_NAMES = {"STORYBOARD": "絵コンテ", "LAYOUT": "レイアウト", "KEYFRAME": "原画"}
-MIME_TYPE = "application/x-animref-image-uid"
+MIME_TYPE = "application/x-animref-image-uids"
 # UI_QT_SAVE_REORDER_V1
 MIME_REFERENCE_TYPE = "application/x-animref-reference-uid"
 
@@ -167,11 +171,11 @@ def _thumbnail(path, size=QSize(152, 116), categories=()):
 
 
 class AssetGrid(QListWidget):
-    assetDropped = Signal(str)
     filePathsDropped = Signal(list)
 
-    def __init__(self):
+    def __init__(self, reference_target):
         super().__init__()
+        self._reference_target = reference_target
         self.setViewMode(QListWidget.ViewMode.IconMode)
         self.setFlow(QListWidget.Flow.LeftToRight)
         self.setResizeMode(QListWidget.ResizeMode.Adjust)
@@ -185,20 +189,25 @@ class AssetGrid(QListWidget):
         self.setIconSize(QSize(152, 116))
         self.setGridSize(QSize(180, 163))
         self.setSpacing(7)
-        self.setSelectionMode(QListWidget.SelectionMode.SingleSelection)
+        self.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
+        self.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
+
+    def ordered_selection(self):
+        return sorted(self.selectedItems(), key=self.row)
 
     def startDrag(self, supported_actions):
-        item = self.currentItem()
-        if item is None:
+        selected = self.ordered_selection()
+        if not selected:
             return
-        uid = item.data(Qt.ItemDataRole.UserRole)
-        if not uid:
-            return
+        payload = {
+            "uids": [item.data(Qt.ItemDataRole.UserRole) for item in selected],
+            "target": self._reference_target(),
+        }
         data = QMimeData()
-        data.setData(MIME_TYPE, str(uid).encode("utf-8"))
+        data.setData(MIME_TYPE, json.dumps(payload).encode("utf-8"))
         drag = QDrag(self)
         drag.setMimeData(data)
-        drag.setPixmap(item.icon().pixmap(110, 86))
+        drag.setPixmap(selected[0].icon().pixmap(110, 86))
         drag.exec(Qt.DropAction.CopyAction)
 
     def dragEnterEvent(self, event):
@@ -226,7 +235,7 @@ class AssetGrid(QListWidget):
 
 
 class ReferenceList(QListWidget):
-    imageDropped = Signal(str)
+    imagesDropped = Signal(dict, int)
     reorderRequested = Signal(str, int)  # reference UID, destination insertion slot
 
     def __init__(self):
@@ -235,7 +244,11 @@ class ReferenceList(QListWidget):
         self.setDragEnabled(True)
         self.setDragDropMode(QListWidget.DragDropMode.DragDrop)
         self.setDefaultDropAction(Qt.DropAction.MoveAction)
-        self.setDropIndicatorShown(True)
+        self.setDropIndicatorShown(False)
+        self._insertion_marker = QFrame(self.viewport())
+        self._insertion_marker.setStyleSheet("background-color: #bdadff")
+        self._insertion_marker.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self._insertion_marker.hide()
         self.setSpacing(4)
         self.setSelectionMode(QListWidget.SelectionMode.SingleSelection)
 
@@ -274,6 +287,7 @@ class ReferenceList(QListWidget):
             self._stop_drag_autoscroll()
             return
         bar.setValue(new_value)
+        self._show_insertion_marker(self._drag_hover_y)
 
     def startDrag(self, supported_actions):
         # Internal drag carries the ReferenceItem's stable UID, NOT the image ID.
@@ -292,63 +306,81 @@ class ReferenceList(QListWidget):
         finally:
             # Also stop when a drag is cancelled with Escape or released outside.
             self._stop_drag_autoscroll()
+            self._insertion_marker.hide()
 
     def _insertion_index_at(self, position):
-        """Find a slot [0..count], using the upper/lower half of each row."""
+        """Find a slot [0..count], including the gaps between item rectangles."""
         item = self.itemAt(position)
-        if item is None:
-            if self.count() and position.y() < self.visualItemRect(self.item(0)).top():
-                return 0
-            return self.count()
-        row = self.row(item)
-        rect = self.visualItemRect(item)
-        return row + (1 if position.y() >= rect.center().y() else 0)
+        if item is not None:
+            return self.row(item) + (position.y() >= self.visualItemRect(item).center().y())
+        return self._insertion_slot(position.y())
+
+    def _insertion_slot(self, y):
+        for row in range(self.count()):
+            if y < self.visualItemRect(self.item(row)).center().y():
+                return row
+        return self.count()
+
+    def _show_insertion_marker(self, y):
+        slot = self._insertion_slot(y)
+        if slot < self.count():
+            edge = self.visualItemRect(self.item(slot)).top()
+        elif self.count():
+            edge = self.visualItemRect(self.item(slot - 1)).bottom() + 1
+        else:
+            edge = 2
+        edge = max(0, min(edge, self.viewport().height() - 2))
+        self._insertion_marker.setGeometry(0, edge, self.viewport().width(), 2)
+        self._insertion_marker.raise_()
+        self._insertion_marker.show()
+
+    def _accepts_drag(self, event):
+        return ((isinstance(event.source(), AssetGrid) and event.mimeData().hasFormat(MIME_TYPE))
+                or (event.source() is self and event.mimeData().hasFormat(MIME_REFERENCE_TYPE)))
 
     def dragEnterEvent(self, event):
-        if (event.mimeData().hasFormat(MIME_TYPE)
-                or event.mimeData().hasFormat(MIME_REFERENCE_TYPE)):
+        if self._accepts_drag(event):
             event.acceptProposedAction()
         else:
             event.ignore()
 
     def dragMoveEvent(self, event):
-        is_internal_reorder = (
-            event.source() is self
-            and event.mimeData().hasFormat(MIME_REFERENCE_TYPE)
-        )
-        if is_internal_reorder:
-            self._set_drag_autoscroll(event.position().toPoint().y())
-        else:
-            # Image Pool -> references is a separate CopyAction, unchanged.
-            self._stop_drag_autoscroll()
-
-        if (event.mimeData().hasFormat(MIME_TYPE)
-                or event.mimeData().hasFormat(MIME_REFERENCE_TYPE)):
+        if self._accepts_drag(event):
+            y = event.position().toPoint().y()
+            self._set_drag_autoscroll(y)
+            self._show_insertion_marker(y)
             event.acceptProposedAction()
         else:
+            self._stop_drag_autoscroll()
+            self._insertion_marker.hide()
             event.ignore()
 
     def dragLeaveEvent(self, event):
         self._stop_drag_autoscroll()
+        self._insertion_marker.hide()
         event.accept()
 
     def dropEvent(self, event):
         self._stop_drag_autoscroll()
-        # Existing image-pool drag remains "add this image to references".
-        if event.mimeData().hasFormat(MIME_TYPE):
-            uid = bytes(event.mimeData().data(MIME_TYPE)).decode("utf-8")
-            self.imageDropped.emit(uid)
-            event.acceptProposedAction()
+        self._insertion_marker.hide()
+        if not self._accepts_drag(event):
+            event.ignore()
             return
-
-        # Dragging a reference within this list asks Blender to reorder data.
-        if event.source() is self and event.mimeData().hasFormat(MIME_REFERENCE_TYPE):
-            uid = bytes(event.mimeData().data(MIME_REFERENCE_TYPE)).decode("utf-8")
-            insertion_index = self._insertion_index_at(event.position().toPoint())
-            self.reorderRequested.emit(uid, insertion_index)
-            event.acceptProposedAction()
+        insertion_index = self._insertion_index_at(event.position().toPoint())
+        try:
+            if event.mimeData().hasFormat(MIME_TYPE):
+                payload = json.loads(bytes(event.mimeData().data(MIME_TYPE)))
+                if not isinstance(payload, dict) or not isinstance(payload.get("uids"), list):
+                    event.ignore()
+                    return
+                self.imagesDropped.emit(payload, insertion_index)
+            else:
+                uid = bytes(event.mimeData().data(MIME_REFERENCE_TYPE)).decode("utf-8")
+                self.reorderRequested.emit(uid, insertion_index)
+        except (UnicodeError, ValueError):
+            event.ignore()
             return
-        event.ignore()
+        event.acceptProposedAction()
 
 
 class RefRow(QFrame):
@@ -358,25 +390,30 @@ class RefRow(QFrame):
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         h = QHBoxLayout(self)
         h.setContentsMargins(10, 8, 10, 8)
-        thumb = QLabel()
-        thumb.setFixedSize(126, 91)
-        thumb.setPixmap(_thumbnail(asset.get("path", ""), QSize(126, 91)))
-        h.addWidget(thumb)
+        self.thumb = QLabel()
+        self.thumb.setFixedSize(126, 91)
+        h.addWidget(self.thumb)
         data = QVBoxLayout()
-        name = asset.get("name", "画像が見つかりません")
-        for txt, bold in (
-            (f"{number:02d}  {name}", True),
-            (f"{ref['start']}–{ref['end']}f   ({ref['duration']}f)", False),
-            (ref.get("instruction", "")[:65] or "指示なし", False),
-        ):
-            label = QLabel(txt)
+        self.labels = [QLabel() for _ in range(3)]
+        self.labels[0].setStyleSheet("font-weight: 600")
+        for i, label in enumerate(self.labels):
             label.setWordWrap(True)
-            if bold:
-                label.setStyleSheet("font-weight: 600")
-            else:
+            if i:
                 label.setObjectName("muted")
             data.addWidget(label)
         h.addLayout(data, 1)
+        self._path = None
+        self.set_content(number, ref, asset)
+
+    def set_content(self, number, ref, asset):
+        path = asset.get("path", "")
+        if path != self._path:
+            self.thumb.setPixmap(_thumbnail(path, QSize(126, 91)))
+            self._path = path
+        name = asset.get("name", "画像が見つかりません")
+        self.labels[0].setText(f"{number:02d}  {name}")
+        self.labels[1].setText(f"{ref['start']}–{ref['end']}f   ({ref['duration']}f)")
+        self.labels[2].setText(ref.get("instruction", "")[:65] or "指示なし")
 
 
 # UI_V3_TIMELINE_LIVE_CLIENT
@@ -386,8 +423,41 @@ def manager_data_key(state):
     if not state:
         return None
     return json.dumps({k: v for k, v in state.items()
-                       if k not in ('frame', 'auto_sync', 'overlay_enabled', 'overlay_opacity')},
+                       if k not in ('scene', 'scene_token', 'frame', 'display_frame', 'display_reference_uid',
+                                    'state_version', 'project_revision', 'project_dirty', 'history',
+                                    'auto_sync', 'overlay_enabled', 'overlay_opacity')},
                       ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+
+
+def _list_scroll_position(view):
+    """Capture the first visible UID and its pixel offset before relayout."""
+    role = Qt.ItemDataRole.UserRole
+    items = [view.item(row) for row in range(view.count())]
+    for row, item in enumerate(items):
+        rect = view.visualItemRect(item)
+        if rect.intersects(view.viewport().rect()):
+            nearby = items[row:] + list(reversed(items[:row]))
+            return ([item.data(role) for item in nearby], rect.top(),
+                    view.horizontalScrollBar().value(), view.verticalScrollBar().value())
+    return ([], 0, view.horizontalScrollBar().value(), view.verticalScrollBar().value())
+
+
+def _restore_list_scroll(view, position):
+    view.doItemsLayout()
+    if position is None:
+        view.horizontalScrollBar().setValue(0)
+        view.verticalScrollBar().setValue(0)
+        return
+    uids, offset, x, y = position
+    role = Qt.ItemDataRole.UserRole
+    items = {view.item(row).data(role): view.item(row) for row in range(view.count())}
+    anchor = next((items[uid] for uid in uids if uid in items), None)
+    bar = view.verticalScrollBar()
+    if anchor is None:
+        bar.setValue(y)
+    else:
+        bar.setValue(bar.value() + view.visualItemRect(anchor).top() - offset)
+    view.horizontalScrollBar().setValue(x)
 
 
 class ManagerWindow(QMainWindow):
@@ -409,6 +479,16 @@ class ManagerWindow(QMainWindow):
         self._overlay_request_kind = None
         self._manager_data_key = None
         self._manager_needs_render = False
+        self._rendered_project_token = None
+        self._rendered_images = []
+        self._rendered_cut_names = None
+        self._rendered_ref_scope = None
+        self._rendered_refs = []
+        self._editor_reference = None
+        self._blocked_project_change = False
+        self._new_after_save = None
+        self._history_after_edit = None
+        self._discard_history_draft = False
         self.pending = None
         self.pending_since = 0.0
         self.last_response = time.monotonic()
@@ -420,15 +500,17 @@ class ManagerWindow(QMainWindow):
         self.setStyleSheet(STYLE)
         self._setup_ui()
         self._setup_page_switcher()
+        self._setup_history_shortcuts()
         self.poller = QTimer(self)
         self.poller.timeout.connect(self._poll)
-        self.poller.start(180)
         if self.demo:
             self.state = demo_data()
             self._render()
             self._set_status("デモモード：Blenderには接続していません")
         else:
-            QTimer.singleShot(50, lambda: self.command("snapshot"))
+            self._manager_page.setEnabled(False)
+            self.command("snapshot")
+        self.poller.start(180)
 
     def _setup_ui(self):
         root = QWidget()
@@ -443,8 +525,21 @@ class ManagerWindow(QMainWindow):
         self.project_label.setObjectName("muted")
         header.addWidget(self.project_label, 1)
         refresh = QPushButton("更新")
-        refresh.clicked.connect(lambda: self.command("snapshot"))
+        refresh.clicked.connect(lambda: self.command("refresh_viewer" if self.state else "snapshot"))
         header.addWidget(refresh)
+        self._history_buttons = {}
+        for direction, text in (("undo", "元に戻す"), ("redo", "やり直す")):
+            button = QPushButton(text)
+            button.setEnabled(False)
+            button.clicked.connect(lambda checked=False, action=direction: self._request_history(action))
+            self._history_buttons[direction] = button
+            header.addWidget(button)
+        new = QPushButton("新規作成")
+        new.clicked.connect(self._new_project)
+        header.addWidget(new)
+        load = QPushButton("JSON読込")
+        load.clicked.connect(self._load_project)
+        header.addWidget(load)
         save = QPushButton("上書き保存")
         save.setToolTip("既存のAnimRef JSONへ保存（未保存の場合は名前を付けて保存）")
         save.clicked.connect(self._save_project)
@@ -452,9 +547,6 @@ class ManagerWindow(QMainWindow):
         save_as = QPushButton("名前を付けて保存…")
         save_as.clicked.connect(self._save_project_as)
         header.addWidget(save_as)
-        load = QPushButton("JSON読込")
-        load.clicked.connect(self._load_project)
-        header.addWidget(load)
         full.addLayout(header)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -500,7 +592,7 @@ class ManagerWindow(QMainWindow):
         ll.addWidget(self.cut_name)
         self.ref_list = ReferenceList()
         self.ref_list.currentRowChanged.connect(self._ref_changed)
-        self.ref_list.imageDropped.connect(self._add_reference)
+        self.ref_list.imagesDropped.connect(self._add_dropped_images)
         self.ref_list.reorderRequested.connect(self._reorder_ref)
         ll.addWidget(self.ref_list, 1)
         ref_commands = QHBoxLayout()
@@ -545,17 +637,23 @@ class ManagerWindow(QMainWindow):
         right_head.addWidget(heading)
         self.image_count = QLabel("0枚")
         self.image_count.setObjectName("muted")
+        self.image_count.setToolTip("画像プールで Ctrl+A を押すと全画像を選択します")
         right_head.addWidget(self.image_count)
         right_head.addStretch(1)
         rr.addLayout(right_head)
-        self.assets = AssetGrid()
+        self.assets = AssetGrid(self._reference_target)
         self.assets.filePathsDropped.connect(self._import_dropped_files)
-        self.assets.itemDoubleClicked.connect(lambda _: self._add_selected_image())
+        self.assets.itemDoubleClicked.connect(self._add_double_clicked_image)
         rr.addWidget(self.assets, 1)
         import_row = QHBoxLayout()
         import_images = QPushButton("画像を追加…")
         import_images.clicked.connect(self._import_images)
         import_row.addWidget(import_images)
+        self.remove_images_button = QPushButton("選択画像を削除…")
+        self.remove_images_button.setEnabled(False)
+        self.remove_images_button.clicked.connect(self._remove_selected_images)
+        self.assets.itemSelectionChanged.connect(self._refresh_asset_selection)
+        import_row.addWidget(self.remove_images_button)
         register = QPushButton("← 選択画像を登録")
         register.setObjectName("primary")
         register.clicked.connect(self._add_selected_image)
@@ -601,7 +699,7 @@ class ManagerWindow(QMainWindow):
             lambda category: self.command("select_category", category=category)
         )
         self._viewer_page.refreshRequested.connect(
-            lambda: self.command("refresh_viewer")
+            lambda: self.command("refresh_viewer" if self.state else "snapshot")
         )
         self._viewer_page.syncRequested.connect(self._request_auto_sync)
         self._viewer_page.cutRequested.connect(self._request_viewer_cut)
@@ -615,9 +713,106 @@ class ManagerWindow(QMainWindow):
         self._manager_page = manager_page
         self.viewer_nav.clicked.connect(lambda: self._set_page("viewer"))
         self.manager_nav.clicked.connect(lambda: self._set_page("manager"))
-        # Initially retain the familiar registration screen during migration.
-        self._set_page("manager", refresh=False)
+        self._set_page("viewer", refresh=False)
         self.setWindowTitle("AnimRef — Viewer / Manager")
+
+    def _setup_history_shortcuts(self):
+        self._history_shortcuts = {"undo": [], "redo": []}
+        for direction, keys in (("undo", "Ctrl+Z"), ("redo", "Ctrl+Y"), ("redo", "Ctrl+Shift+Z")):
+            shortcut = QShortcut(QKeySequence(keys), self._manager_page)
+            shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            shortcut.activated.connect(lambda action=direction: self._request_history(action, shortcut=True))
+            self._history_shortcuts[direction].append(shortcut)
+        QApplication.instance().focusChanged.connect(self._refresh_history_controls)
+        self._refresh_history_controls()
+
+    def _history_text_focus(self):
+        return isinstance(QApplication.focusWidget(), (QLineEdit, QTextEdit, QPlainTextEdit, QAbstractSpinBox))
+
+    def _refresh_history_controls(self, *_):
+        history = (self.state or {}).get("history", {})
+        ready = not (self.demo or self.pending or self._blocked_project_change)
+        shortcuts_allowed = not self._history_text_focus()
+        for direction, shortcut_text in (("undo", "Ctrl+Z"), ("redo", "Ctrl+Y / Ctrl+Shift+Z")):
+            button = self._history_buttons[direction]
+            operation = history.get(direction)
+            button.setEnabled(bool(ready and operation))
+            button.setToolTip(f"{button.text()}：{operation}（{shortcut_text}）" if operation
+                              else history.get("notice") or "対象の編集履歴がありません")
+            for shortcut in self._history_shortcuts[direction]:
+                shortcut.setEnabled(bool(ready and operation and shortcuts_allowed))
+
+    def _confirm_history_draft(self, direction):
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("未確定の編集")
+        dialog.setIcon(QMessageBox.Icon.Warning)
+        dialog.setText("表示尺・指示文に未確定の編集があります。")
+        dialog.setInformativeText(
+            "確定すると、その編集が直後の「元に戻す」の対象になります。" if direction == "undo" else
+            "確定すると新しい編集になるため、それまでの「やり直し」履歴は消去されます。")
+        apply = dialog.addButton("編集を確定", QMessageBox.ButtonRole.AcceptRole)
+        discard = dialog.addButton("未確定の編集を破棄して操作", QMessageBox.ButtonRole.DestructiveRole)
+        dialog.addButton(QMessageBox.StandardButton.Cancel)
+        dialog.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        dialog.exec()
+        selected = dialog.clickedButton()
+        dialog.deleteLater()
+        if selected == apply:
+            return "apply"
+        if selected == discard:
+            return "discard"
+        return "cancel"
+
+    def _request_history(self, direction, shortcut=False):
+        if shortcut and self._history_text_focus():
+            return
+        if (self.demo or self.pending or not self.state or self._blocked_project_change
+                or self._pages.currentWidget() is not self._manager_page):
+            return
+        history = self.state.get("history", {})
+        if not history.get(direction):
+            return
+        token = self.state.get("project_token")
+        version = history["version"]
+        draft = self._editor_update_for_save()
+        choice = self._confirm_history_draft(direction) if draft is not None else "none"
+        if choice == "cancel":
+            return
+        if (self.pending or token != self.state.get("project_token")
+                or version != self.state.get("history", {}).get("version")):
+            self._set_status("Projectまたは編集履歴が変わりました。もう一度操作してください。", True)
+            return
+        self._set_project_edit_busy(True)
+        if choice == "apply":
+            self.command("update_reference", **draft)
+            if self.pending:
+                self._history_after_edit = (direction, token)
+        else:
+            self.command(direction, history_version=version)
+            if self.pending:
+                self._discard_history_draft = choice == "discard"
+        if not self.pending:
+            self._set_project_edit_busy(False)
+
+    def _finish_history_step(self, applied):
+        if self._pending_action == "update_reference" and self._history_after_edit is not None:
+            direction, token = self._history_after_edit
+            self._history_after_edit = None
+            if applied and self.state.get("project_token") == token:
+                history = self.state.get("history", {})
+                if history.get(direction):
+                    self.command(direction, history_version=history["version"])
+                    if self.pending:
+                        return
+                elif direction == "redo":
+                    self._set_status("編集を確定しました。以前のやり直し履歴は消去されました。")
+            self._set_project_edit_busy(False)
+        elif self._pending_action in {"undo", "redo"}:
+            if applied and self._discard_history_draft:
+                self._ref_changed(self.ref_list.currentRow())
+            self._discard_history_draft = False
+            self._set_project_edit_busy(False)
+        self._refresh_history_controls()
 
     def _set_page(self, page, refresh=True):
         """Switch views without destroying Manager state or losing unsaved edits."""
@@ -638,7 +833,7 @@ class ManagerWindow(QMainWindow):
             self.manager_nav.setChecked(False)
             if self.state is not None:
                 self._viewer_page.set_snapshot(self.state)
-            if refresh and not self.demo and not self.pending:
+            if refresh and self.state is not None and not self.demo and not self.pending:
                 self.command("snapshot")
         else:
             self._pages.setCurrentWidget(self._manager_page)
@@ -666,7 +861,7 @@ class ManagerWindow(QMainWindow):
         including V-3.1's background snapshot probe. Never silently discard a
         toggle or let a stale notification flip it back before acknowledgement.
         """
-        if self.demo:
+        if self.demo or self._blocked_project_change:
             return
         if self.state is None:
             self._set_status('Blenderへの接続を確認してください', True)
@@ -687,7 +882,7 @@ class ManagerWindow(QMainWindow):
             self._viewer_page.set_snapshot(self.state)
 
     def _request_overlay_enabled(self, enabled):
-        if self.demo or self.state is None:
+        if self.demo or self.state is None or self._blocked_project_change:
             return
         wanted = bool(enabled)
         self._viewer_page._overlay_pending = wanted
@@ -695,7 +890,7 @@ class ManagerWindow(QMainWindow):
         self._set_status('カメラ重畳の切替を予約しました')
 
     def _request_overlay_opacity(self, percent):
-        if self.demo or self.state is None:
+        if self.demo or self.state is None or self._blocked_project_change:
             return
         wanted = max(0, min(100, int(percent)))
         self._viewer_page._opacity_pending = wanted
@@ -704,10 +899,75 @@ class ManagerWindow(QMainWindow):
     def _set_status(self, text, error=False):
         self.status.setText(text)
         self.status.setStyleSheet("color: #ff9999" if error else "color: #b6b3ce")
+        if self.state is None or self._pages.currentWidget() is self._viewer_page:
+            self._viewer_page.status.setText(text)
+
+    # A queued interaction belongs to the Project that produced its UI.
+    def _clear_project_intents(self):
+        self._queued_viewer_command = None
+        self._queued_sync_enabled = None
+        self._queued_overlay_enabled = None
+        self._queued_overlay_opacity = None
+        self._sync_request_id = None
+        self._overlay_request_id = None
+        self._overlay_request_kind = None
+        self._viewer_page._sync_pending = None
+        self._viewer_page._overlay_pending = None
+        self._viewer_page._opacity_pending = None
+        self._viewer_page._opacity_timer.stop()
+        self._viewer_page.opacity_slider.setSliderDown(False)
+
+    def _apply_snapshot(self, incoming, allow_project_change=False):
+        if self.state is not None and (
+                incoming.get('state_version', 0) < self.state.get('state_version', 0)):
+            return False
+        changed = (self.state is not None and
+                   self.state.get('project_token') != incoming.get('project_token'))
+        manager_visible = self._pages.currentWidget() is self._manager_page
+        if changed:
+            self._clear_project_intents()
+            if not allow_project_change and (QApplication.activeModalWidget() is not None or
+                    (manager_visible and self._editor_update_for_save() is not None)):
+                self._blocked_project_change = True
+                self._set_status(
+                    "Projectが変わりました。未適用の入力を元に戻すまで操作を停止します。", True)
+                return False
+            self.selected_uid = None
+            self.ref_index = -1
+        self._blocked_project_change = False
+        previous = self.state
+        self.state = incoming
+        self._manager_needs_render = manager_data_key(incoming) != self._manager_data_key
+        if (not changed and previous is not None and self._manager_needs_render
+                and previous['images'] != incoming['images']
+                and self._apply_asset_removals(previous, incoming)):
+            self._manager_data_key = manager_data_key(incoming)
+            self._manager_needs_render = False
+        if manager_visible and self._manager_needs_render:
+            self._render()
+        else:
+            self.project_label.setText(
+                f"{incoming['project']}  /  Scene: {incoming['scene']}  /  {incoming['frame']}f")
+            self._viewer_page.set_snapshot(incoming)
+        if "history" in incoming:
+            self._refresh_history_controls()
+            notice = incoming["history"].get("notice")
+            if notice and (previous is None or previous.get("history") != incoming["history"]):
+                self._set_status(notice, True)
+        return True
 
     def command(self, action, **args):
         if self.demo:
             self._set_status("デモモードは読み取り専用です")
+            return
+        if self.session_dir is None:
+            self._set_status("Blenderとの接続先が見つかりません", True)
+            return
+        if self._blocked_project_change and action != "snapshot":
+            self._set_status("Sceneが変わりました。元のSceneに戻るか、入力を元に戻してください。", True)
+            return
+        if action != "snapshot" and not self.state:
+            self._set_status("Blenderとの接続を確認してください", True)
             return
         if self.pending:
             if self._viewer_probe_pending and self._queued_viewer_command is None:
@@ -720,15 +980,17 @@ class ManagerWindow(QMainWindow):
         ident = uuid4().hex
         request = {"id": ident, "action": action, "args": args}
         if self.state is not None:
-            request["expect_scene"] = self.state["scene"]
+            request["expect_project_token"] = self.state.get("project_token")
         try:
             write_json_atomic(self.session_dir / "requests" / (ident + ".json"), request)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             self._set_status(f"接続エラー: {exc}", True)
             return
         self.pending = ident
+        self._pending_action = action
         self.pending_since = time.monotonic()
-        self._set_status("Blenderで処理中…")
+        self._refresh_history_controls()
+        self._set_status("Blenderへの接続待ち…" if self.state is None else "Blenderで処理中…")
 
     def _poll(self):
         if self.demo:
@@ -782,6 +1044,8 @@ class ManagerWindow(QMainWindow):
             try:
                 data = read_json(path)
                 path.unlink(missing_ok=True)
+                if not isinstance(data, dict):
+                    raise ValueError("Blenderの応答形式が不正です")
                 is_sync_response = self.pending == getattr(self, '_sync_request_id', None)
                 is_overlay_response = self.pending == getattr(self, '_overlay_request_id', None)
                 overlay_kind = self._overlay_request_kind if is_overlay_response else None
@@ -789,26 +1053,38 @@ class ManagerWindow(QMainWindow):
                 self.last_response = time.monotonic()
                 was_probe = self._viewer_probe_pending
                 self._viewer_probe_pending = False
+                applied = False
                 if data.get("ok") and isinstance(data.get("state"), dict):
+                    connecting = self.state is None
                     incoming = data["state"]
-                    if was_probe and self._pages.currentWidget() is self._viewer_page:
-                        # Silent fallback poll must NEVER reset Manager edit controls.
-                        if incoming != self.state:
-                            self.state = incoming
-                            self._manager_needs_render = (
-                                manager_data_key(incoming) != self._manager_data_key
-                            )
-                            self._viewer_page.set_snapshot(incoming)
-                            status_label = getattr(self._viewer_page, 'status', None)
-                            if status_label is not None:
-                                status_label.setText('同期経路：Snapshot補完（V-3.1）')
-                    else:
-                        self.state = incoming
-                        self._render()
-                        self._set_status(data.get("message", "更新しました"))
+                    required = {"project", "scene", "frame", "images", "cuts",
+                                "active_cut_index", "active_category"}
+                    if connecting and not required.issubset(incoming):
+                        raise ValueError("初期Snapshotに必要な情報がありません")
+                    applied = self._apply_snapshot(
+                        incoming, allow_project_change=self._pending_action in {"load_project", "create_project"})
+                    if applied:
+                        if self._pending_action == "add_references" and data.get("reveal_reference_uid"):
+                            self._reveal_reference(data["reveal_reference_uid"])
+                        if connecting:
+                            self._manager_page.setEnabled(True)
+                            # Give the live channel time to publish after the initial response.
+                            self._last_live_state_at = self.last_response
+                        if was_probe and self._pages.currentWidget() is self._viewer_page:
+                            self._viewer_page.status.setText('同期経路：Snapshot補完（V-3.1）')
+                        elif not was_probe:
+                            self._set_status(data.get("message", "更新しました"))
                 else:
-                    self._set_status(data.get("message", "処理に失敗しました"), True)
-                    if not was_probe and self.state and "Scene" in data.get("message", ""):
+                    message = data.get("message", "処理に失敗しました")
+                    self._set_status(message, True)
+                    if self._pending_action in {"remove_images", "add_references", "undo", "redo"}:
+                        if isinstance(data.get("state"), dict):
+                            self._apply_snapshot(data["state"])
+                        if data.get("image_usage"):
+                            self._warn_images_in_use(message, data["image_usage"])
+                    if data.get("code") == "PROJECT_CHANGED":
+                        self._clear_project_intents()
+                        self._blocked_project_change = True
                         QTimer.singleShot(100, lambda: self.command("snapshot"))
                 if is_sync_response:
                     self._sync_request_id = None
@@ -833,6 +1109,8 @@ class ManagerWindow(QMainWindow):
                         self._viewer_page._opacity_pending = None
                     if self.state is not None:
                         self._viewer_page.set_snapshot(self.state)
+                self._finish_new_project_step(applied)
+                self._finish_history_step(applied)
             except (ValueError, OSError) as exc:
                 if self.pending == getattr(self, '_overlay_request_id', None):
                     self._overlay_request_id = None
@@ -850,6 +1128,8 @@ class ManagerWindow(QMainWindow):
                 self.pending = None
                 self._viewer_probe_pending = False
                 self._set_status(f"応答の読み取り失敗: {exc}", True)
+                self._finish_new_project_step(False)
+                self._finish_history_step(False)
         elif time.monotonic() - self.pending_since > 30:
             if self.pending == getattr(self, '_overlay_request_id', None):
                 self._overlay_request_id = None
@@ -869,6 +1149,8 @@ class ManagerWindow(QMainWindow):
             self.pending = None
             self._viewer_probe_pending = False
             self._set_status("Blenderから応答がありません。Blenderが起動中か確認してください。", True)
+            self._finish_new_project_step(False)
+            self._finish_history_step(False)
 
     # UI_V3_1_VIEWER_POLL_FALLBACK
     def _poll_viewer_snapshot_fallback(self):
@@ -878,7 +1160,7 @@ class ManagerWindow(QMainWindow):
         the existing request/response protocol. Only used while Viewer is visible.
         It is intentionally silent and never redraws the Manager form.
         """
-        if (self.demo or self.session_dir is None or self.pending or
+        if (self.demo or self.session_dir is None or self.state is None or self.pending or
                 self._pages.currentWidget() is not self._viewer_page):
             return
         now = time.monotonic()
@@ -896,17 +1178,19 @@ class ManagerWindow(QMainWindow):
             return
         self.pending = ident
         self.pending_since = now
+        self._pending_action = "snapshot"
         self._viewer_probe_pending = True
 
     def _poll_live_state(self):
-        """Read the Blender-published snapshot only while Viewer is visible."""
-        if (self.session_dir is None or self.pending or
-                self._pages.currentWidget() is not self._viewer_page):
+        """Apply live state without rebuilding Manager for Timeline or Scene changes."""
+        if self.session_dir is None or self.pending or self.state is None:
+            return
+        if QApplication.activeModalWidget() is not None:
             return
         path = self.session_dir / 'state' / 'latest.json'
         try:
             mtime = path.stat().st_mtime_ns
-            if mtime == self._live_mtime_ns:
+            if mtime == self._live_mtime_ns and not self._blocked_project_change:
                 return
             result = read_json(path)
             new_state = result.get('state') if isinstance(result, dict) else None
@@ -917,12 +1201,8 @@ class ManagerWindow(QMainWindow):
             return
         self._live_mtime_ns = mtime
         self._last_live_state_at = time.monotonic()
-        self.state = new_state
-        self._manager_needs_render = manager_data_key(new_state) != self._manager_data_key
-        self._viewer_page.set_snapshot(new_state)
-        status_label = getattr(self._viewer_page, 'status', None)
-        if status_label is not None:
-            status_label.setText('同期経路：ライブ通知（V-3.1）')
+        if self._apply_snapshot(new_state) and self._pages.currentWidget() is self._viewer_page:
+            self._viewer_page.status.setText('同期経路：ライブ通知（V-3.1）')
 
     def _current_cut(self):
         if not self.state:
@@ -939,69 +1219,163 @@ class ManagerWindow(QMainWindow):
 
     def _render(self):
         s = self.state
+        reset = self._manager_data_key is None or s.get("project_token") != self._rendered_project_token
         self.project_label.setText(f"{s['project']}  /  Scene: {s['scene']}  /  {s['frame']}f")
+        cut_names = [(cut["uid"], cut["name"]) for cut in s["cuts"]]
         with QSignalBlocker(self.cut_combo):
-            self.cut_combo.clear()
-            for cut in s["cuts"]:
-                self.cut_combo.addItem(cut["name"])
-            self.cut_combo.setCurrentIndex(s["active_cut_index"] if s["cuts"] else -1)
+            if reset or cut_names != self._rendered_cut_names:
+                self.cut_combo.clear()
+                self.cut_combo.addItems([name for _, name in cut_names])
+                self._rendered_cut_names = cut_names
+            self.cut_combo.setCurrentIndex(s["active_cut_index"] if cut_names else -1)
         for key, button in self.category_buttons.items():
             button.setChecked(key == s["active_category"])
         cut = self._current_cut()
         self.cut_name.setText(
             f"{cut['name']}  —  {CATEGORY_NAMES[s['active_category']]}  /  登録順" if cut else "カットを作成してください"
         )
-        image_lookup = {a["uid"]: a for a in s["images"]}
-        self.assets.clear()
-        for asset in s["images"]:
-            item = QListWidgetItem(QIcon(_thumbnail(asset["path"], categories=asset["categories"])), asset["name"])
-            item.setToolTip(asset["path"] or "画像ファイルなし")
-            item.setData(Qt.ItemDataRole.UserRole, asset["uid"])
-            self.assets.addItem(item)
-        self.image_count.setText(f"{len(s['images'])}枚")
-        current_uid = self.selected_uid
-        self.ref_list.blockSignals(True)
-        try:
-            self.ref_list.clear()
-            for i, ref in enumerate(self._current_refs()):
-                item = QListWidgetItem()
-                item.setData(Qt.ItemDataRole.UserRole, ref["uid"])
-                item.setSizeHint(QSize(220, 112))
-                self.ref_list.addItem(item)
-                row = RefRow(i+1, ref, image_lookup.get(ref["image_id"], {}))
-                self.ref_list.setItemWidget(item, row)
-            for index in range(self.ref_list.count()):
-                if self.ref_list.item(index).data(Qt.ItemDataRole.UserRole) == current_uid:
-                    self.ref_list.setCurrentRow(index)
-                    break
-            else:
-                self.ref_list.setCurrentRow(0 if self.ref_list.count() else -1)
-        finally:
-            self.ref_list.blockSignals(False)
-        self._ref_changed(self.ref_list.currentRow())
+        self._render_assets(s["images"], reset)
+        self._render_references(cut, reset)
         if hasattr(self, "_viewer_page"):
             self._viewer_page.set_snapshot(s)
+        self._rendered_project_token = s.get("project_token")
         self._manager_data_key = manager_data_key(s)
         self._manager_needs_render = False
+
+    def _render_assets(self, images, reset=False):
+        if not reset and images == self._rendered_images:
+            return
+        view = self.assets
+        role = Qt.ItemDataRole.UserRole
+        position = None if reset else _list_scroll_position(view)
+        previous = {} if reset else {asset["uid"]: asset for asset in self._rendered_images}
+        selected = set() if reset else {item.data(role) for item in view.selectedItems()}
+        current = view.currentItem()
+        current_uid = current.data(role) if current is not None and not reset else None
+        wanted = {asset["uid"] for asset in images}
+        with QSignalBlocker(view):
+            if reset:
+                view.clear()
+            for row in range(view.count() - 1, -1, -1):
+                if view.item(row).data(role) not in wanted:
+                    view.takeItem(row)
+            existing = {view.item(row).data(role): view.item(row) for row in range(view.count())}
+            for row, asset in enumerate(images):
+                uid = asset["uid"]
+                item = existing.get(uid)
+                if item is None:
+                    item = QListWidgetItem()
+                    item.setData(role, uid)
+                    view.insertItem(row, item)
+                    existing[uid] = item
+                elif view.row(item) != row:
+                    view.insertItem(row, view.takeItem(view.row(item)))
+                before = previous.get(uid, {})
+                if (before.get("path"), before.get("categories")) != (asset["path"], asset["categories"]):
+                    item.setIcon(QIcon(_thumbnail(asset["path"], categories=asset["categories"])))
+                    item.setToolTip(asset["path"] or "画像ファイルなし")
+                if before.get("name") != asset["name"]:
+                    item.setText(asset["name"])
+            view.setCurrentItem(existing.get(current_uid), QItemSelectionModel.SelectionFlag.NoUpdate)
+            for uid, item in existing.items():
+                item.setSelected(uid in selected)
+            _restore_list_scroll(view, position)
+        self._rendered_images = images
+        self._refresh_asset_selection()
+
+    def _ref_scope(self, cut):
+        return (self.state.get("project_token"), cut["uid"] if cut else None,
+                self.state["active_category"])
+
+    def _render_references(self, cut, reset):
+        refs = self._current_refs()
+        assets = {asset["uid"]: asset for asset in self.state["images"]}
+        rows = [(ref, {key: assets.get(ref["image_id"], {}).get(key, default)
+                       for key, default in (("path", ""), ("name", "画像が見つかりません"))})
+                for ref in refs]
+        scope = self._ref_scope(cut)
+        new_scope = reset or scope != self._rendered_ref_scope
+        if not new_scope and rows == self._rendered_refs:
+            return
+
+        view = self.ref_list
+        previous = {} if new_scope else {
+            ref["uid"]: (index, (ref, asset))
+            for index, (ref, asset) in enumerate(self._rendered_refs)
+        }
+        uids = [ref["uid"] for ref in refs]
+        wanted = set(uids)
+        structure_changed = new_scope or list(previous) != uids
+        position = None if new_scope else _list_scroll_position(view)
+        selected_uid = self.selected_uid
+        role = Qt.ItemDataRole.UserRole
+        with QSignalBlocker(view):
+            if new_scope:
+                view.clear()
+            for row in range(view.count() - 1, -1, -1):
+                if view.item(row).data(role) not in wanted:
+                    view.takeItem(row)
+            existing = {view.item(row).data(role): view.item(row) for row in range(view.count())}
+            for row, (ref, asset) in enumerate(rows):
+                item = existing.get(ref["uid"])
+                if item is None:
+                    item = QListWidgetItem()
+                    item.setData(role, ref["uid"])
+                    item.setSizeHint(QSize(220, 112))
+                    view.insertItem(row, item)
+                elif view.row(item) != row:
+                    view.insertItem(row, view.takeItem(view.row(item)))
+                widget = view.itemWidget(item)
+                if widget is None:
+                    view.setItemWidget(item, RefRow(row + 1, ref, asset))
+                elif previous.get(ref["uid"]) != (row, (ref, asset)):
+                    widget.set_content(row + 1, ref, asset)
+
+            if structure_changed:
+                if selected_uid in wanted and not new_scope:
+                    view.setCurrentRow(uids.index(selected_uid))
+                else:
+                    view.setCurrentRow(0 if rows and not previous else -1)
+                _restore_list_scroll(view, position)
+        self._rendered_ref_scope = scope
+        self._rendered_refs = rows
+        self._ref_changed(view.currentRow(), preserve_draft=not new_scope)
+
+    def _reveal_reference(self, uid):
+        if self._pages.currentWidget() is self._manager_page:
+            for row in range(self.ref_list.count()):
+                item = self.ref_list.item(row)
+                if item.data(Qt.ItemDataRole.UserRole) == uid:
+                    self.ref_list.scrollToItem(item)
+                    return
 
     def _cut_changed(self, index):
         if index >= 0:
             self.selected_uid = None
             self.command("select_cut", index=index)
 
-    def _ref_changed(self, row):
+    def _ref_changed(self, row, preserve_draft=False):
         refs = self._current_refs()
         self.ref_index = row if 0 <= row < len(refs) else -1
         if self.ref_index < 0:
             self.selected_uid = None
+            self._editor_reference = None
             self.duration.setValue(1)
             self.instruction.clear()
             return
         ref = refs[row]
         self.selected_uid = ref["uid"]
+        identity = (self._ref_scope(self._current_cut()), self.selected_uid)
+        saved = (ref["duration"], ref["instruction"])
+        if preserve_draft and self._editor_reference and self._editor_reference[0] == identity:
+            draft = (self.duration.value(), self.instruction.toPlainText())
+            if draft != self._editor_reference[1] and draft != saved:
+                return
+        self._editor_reference = (identity, saved)
         with QSignalBlocker(self.duration):
             self.duration.setValue(ref["duration"])
-        self.instruction.setPlainText(ref["instruction"])
+        if self.instruction.toPlainText() != ref["instruction"]:
+            self.instruction.setPlainText(ref["instruction"])
 
     def _selected_ref_args(self):
         refs = self._current_refs()
@@ -1013,8 +1387,9 @@ class ManagerWindow(QMainWindow):
     def _apply_ref(self):
         args = self._selected_ref_args()
         if args:
-            self.command("update_reference", **args,
-                         duration=self.duration.value(), instruction=self.instruction.toPlainText())
+            update = self._editor_update_for_save()
+            self.command("update_reference", **(update or dict(
+                args, duration=self.duration.value(), instruction=self.instruction.toPlainText())))
 
     def _move_ref(self, direction):
         args = self._selected_ref_args()
@@ -1048,21 +1423,109 @@ class ManagerWindow(QMainWindow):
     def _delete_ref(self):
         args = self._selected_ref_args()
         if args and QMessageBox.question(self, "資料の削除", "選択資料を削除しますか？") == QMessageBox.StandardButton.Yes:
-            self.selected_uid = None
             self.command("remove_reference", **args)
 
-    def _add_selected_image(self):
-        item = self.assets.currentItem()
-        if item:
-            self._add_reference(item.data(Qt.ItemDataRole.UserRole))
-        else:
-            self._set_status("右側の画像を選択してください", True)
+    def _apply_asset_removals(self, previous, incoming):
+        """Apply a pool-only deletion without rebuilding the draft or lists."""
+        if manager_data_key(dict(incoming, images=previous["images"])) != self._manager_data_key:
+            return False
+        keep = {asset["uid"] for asset in incoming["images"]}
+        if (len(incoming["images"]) >= len(previous["images"])
+                or incoming["images"] != [asset for asset in previous["images"] if asset["uid"] in keep]):
+            return False
 
-    def _add_reference(self, uid):
-        if not self._current_cut():
+        self._render_assets(incoming["images"])
+        return True
+
+    def _refresh_asset_selection(self):
+        selected = len(self.assets.selectedItems())
+        self.image_count.setText(f"{self.assets.count()}枚 / 選択 {selected}枚")
+        self.remove_images_button.setEnabled(not self.demo and selected > 0)
+
+    def _remove_selected_images(self):
+        items = self.assets.selectedItems()
+        if not items or self.demo or not self.state:
+            return
+        if self.pending:
+            self._set_status("前の操作を処理中です。完了後に削除してください。", True)
+            return
+        if self._blocked_project_change:
+            self._set_status("Projectが変わりました。画面を更新してください。", True)
+            return
+        token = self.state["project_token"]
+        uids = [item.data(Qt.ItemDataRole.UserRole) for item in items]
+        names = [item.text() for item in items]
+        question = QMessageBox(self)
+        question.setIcon(QMessageBox.Icon.Question)
+        question.setWindowTitle("画像プールから削除")
+        question.setTextFormat(Qt.TextFormat.PlainText)
+        question.setText(f"選択した{len(names)}枚を画像プールから削除しますか？")
+        question.setInformativeText("\n".join(names[:8]))
+        if len(names) > 8:
+            question.setDetailedText("\n".join(names))
+        question.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        question.setDefaultButton(QMessageBox.StandardButton.No)
+        answer = question.exec()
+        question.deleteLater()
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        if self.state["project_token"] == token:
+            self.command("remove_images", uids=uids)
+        else:
+            self._set_status("Projectが変わりました。画像を選び直してください。", True)
+
+    def _warn_images_in_use(self, message, usage):
+        lines = [
+            f"{entry['image_name']} / {entry['cut_name']} / "
+            f"{CATEGORY_NAMES.get(entry['category'], entry['category'])} / {entry['count']}件"
+            for entry in usage
+        ]
+        warning = QMessageBox(self)
+        warning.setIcon(QMessageBox.Icon.Warning)
+        warning.setWindowTitle("使用中の画像")
+        warning.setTextFormat(Qt.TextFormat.PlainText)
+        warning.setText(message)
+        warning.setInformativeText("\n".join(lines[:8]))
+        if len(lines) > 8:
+            warning.setDetailedText("\n".join(lines))
+        warning.exec()
+        warning.deleteLater()
+
+    def _reference_target(self):
+        cut = self._current_cut()
+        if not cut:
+            return None
+        return {"project_token": self.state.get("project_token"), "cut_uid": cut["uid"],
+                "category": self.state["active_category"],
+                "expected_refs": [ref["uid"] for ref in self._current_refs()]}
+
+    def _add_selected_image(self):
+        uids = [item.data(Qt.ItemDataRole.UserRole) for item in self.assets.ordered_selection()]
+        if not uids:
+            self._set_status("登録する画像を選択してください", True)
+            return
+        self._request_reference_batch(uids, self._reference_target())
+
+    def _add_double_clicked_image(self, item):
+        self._request_reference_batch([item.data(Qt.ItemDataRole.UserRole)], self._reference_target())
+
+    def _add_dropped_images(self, payload, insertion_index):
+        self._request_reference_batch(payload["uids"], payload.get("target"), insertion_index)
+
+    def _request_reference_batch(self, uids, target, insertion_index=None):
+        current = self._reference_target()
+        if current is None:
             self._set_status("先にカットを作成してください", True)
             return
-        self.command("add_reference", image_id=uid)
+        if target != current:
+            self._set_status("登録先のカット・資料順が変わりました。選び直してください。", True)
+            return
+        if self.pending:
+            self._set_status("前の操作を処理中です。完了後に登録してください。", True)
+            return
+        self.command("add_references", uids=uids, cut_uid=target["cut_uid"],
+                     category=target["category"], expected_refs=target["expected_refs"],
+                     insertion_index=insertion_index)
 
     def _delete_cut(self):
         if self._current_cut() and QMessageBox.question(
@@ -1100,19 +1563,21 @@ class ManagerWindow(QMainWindow):
         ref = refs[self.ref_index]
         duration = self.duration.value()
         instruction = self.instruction.toPlainText()
-        if duration == ref["duration"] and instruction == ref["instruction"]:
+        editor = getattr(self, "_editor_reference", None)
+        expected = editor[1] if editor else (ref["duration"], ref["instruction"])
+        if (duration, instruction) == expected:
             return None
         return {
             "index": self.ref_index,
             "uid": ref["uid"],
-            "expected_duration": ref["duration"],
-            "expected_instruction": ref["instruction"],
+            "expected_duration": expected[0],
+            "expected_instruction": expected[1],
             "duration": duration,
             "instruction": instruction,
         }
 
-    def _submit_project_save(self, path):
-        args = {"path": path}
+    def _submit_project_save(self, path, **options):
+        args = {"path": path, **options}
         update = self._editor_update_for_save()
         if update is not None:
             args["ref_update"] = update
@@ -1134,19 +1599,117 @@ class ManagerWindow(QMainWindow):
         if not self.state:
             self._set_status("Blenderとの接続が完了していません", True)
             return
-        current_path = self.state.get("project_filepath", "")
-        path, _ = QFileDialog.getSaveFileName(
-            self, "プロジェクトを名前を付けて保存", current_path, "AnimRef JSON (*.json)"
-        )
+        path = self._choose_project_save_path()
         if path:
-            if not path.lower().endswith(".json"):
-                path += ".json"
             self._submit_project_save(path)
+
+    def _choose_project_save_path(self):
+        path, _ = QFileDialog.getSaveFileName(
+            self, "プロジェクトを名前を付けて保存", self.state.get("project_filepath", ""),
+            "AnimRef JSON (*.json)", options=QFileDialog.Option.DontConfirmOverwrite,
+        )
+        if not path:
+            return ""
+        if not path.lower().endswith(".json"):
+            path += ".json"
+        if Path(path).exists() and QMessageBox.question(
+            self, "上書き保存の確認", f"既存のJSONを上書きしますか？\n{path}",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        ) != QMessageBox.StandardButton.Yes:
+            return ""
+        return path
+
+    def _confirm_new_project(self):
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("未保存の変更")
+        dialog.setIcon(QMessageBox.Icon.Warning)
+        dialog.setText("現在のプロジェクトに未保存の変更があります。")
+        save = dialog.addButton("保存して新規作成", QMessageBox.ButtonRole.AcceptRole)
+        discard = dialog.addButton("保存せず新規作成", QMessageBox.ButtonRole.DestructiveRole)
+        dialog.addButton(QMessageBox.StandardButton.Cancel)
+        dialog.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        dialog.exec()
+        clicked = dialog.clickedButton()
+        dialog.deleteLater()
+        if clicked == save:
+            return "save"
+        if clicked == discard:
+            return "discard"
+        return "cancel"
+
+    def _new_project(self):
+        if self.demo or not self.state or self._blocked_project_change:
+            self._set_status("Blenderとの接続と現在のProjectを確認してください。", True)
+            return
+        if self.pending or self._new_after_save is not None:
+            self._set_status("前の操作を処理中です", True)
+            return
+
+        source = self.state
+        name, accepted = QInputDialog.getText(
+            self, "新規プロジェクト", f"プロジェクト名（{DEFAULT_PROJECT_FPS} fps）",
+            QLineEdit.EchoMode.Normal, DEFAULT_PROJECT_NAME,
+        )
+        if not accepted:
+            return
+        try:
+            name = validate_project_name(name)
+        except ValueError as exc:
+            self._set_status(str(exc), True)
+            return
+
+        path = ""
+        if source.get("project_dirty") or self._editor_update_for_save() is not None:
+            choice = self._confirm_new_project()
+            if choice == "cancel":
+                return
+            if choice == "save":
+                path = source.get("project_filepath") or self._choose_project_save_path()
+                if not path:
+                    return
+
+        token = source.get("project_token")
+        revision = source.get("project_revision")
+        if (self.state.get("project_token") != token
+                or self.state.get("project_revision") != revision or self.pending):
+            self._set_status("Projectの状態が変わりました。画面を更新してやり直してください。", True)
+            return
+
+        self._set_project_edit_busy(True)
+        if path:
+            self._submit_project_save(path, expected_revision=revision)
+            if self.pending:
+                self._new_after_save = (token, name)
+        else:
+            self.command("create_project", name=name, expected_revision=revision)
+        if not self.pending:
+            self._set_project_edit_busy(False)
+
+    def _set_project_edit_busy(self, busy):
+        self._manager_page.setEnabled(not busy)
+        self.viewer_nav.setEnabled(not busy)
+        self.manager_nav.setEnabled(not busy)
+
+    def _finish_new_project_step(self, applied):
+        if self._pending_action == "save_project" and self._new_after_save is not None:
+            token, name = self._new_after_save
+            self._new_after_save = None
+            if (applied and self.state.get("project_token") == token
+                    and self.state.get("project_revision") and not self.state.get("project_dirty", True)):
+                # Continue only from the validated Save acknowledgment.
+                self.command("create_project", name=name,
+                             expected_revision=self.state["project_revision"])
+                if self.pending:
+                    return
+            self._set_project_edit_busy(False)
+        elif self._pending_action == "create_project":
+            self._set_project_edit_busy(False)
 
     def _load_project(self):
         path, _ = QFileDialog.getOpenFileName(self, "プロジェクト読込", "", "AnimRef JSON (*.json)")
         if path and QMessageBox.question(
-            self, "プロジェクト読込", "現在のBlender Sceneの資料データを置き換えます。続けますか？"
+            self, "プロジェクト読込", "現在の .blend の共通Projectと未適用の編集を置き換えます。続けますか？"
         ) == QMessageBox.StandardButton.Yes:
             self.selected_uid = None
             self.command("load_project", path=path)

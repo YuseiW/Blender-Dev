@@ -90,12 +90,7 @@ def add_reference(
 
         return existing, "DUPLICATE"
 
-    reference = collection.add()
-
-    reference.uid = generate_uid("ref")
-    reference.image_id = image_id
-    reference.duration = duration
-    reference.instruction = ""
+    reference = _append_reference(collection, image_id, duration)
 
     # 追加したReferenceItemを選択状態にする
     active_property = get_active_index_property(
@@ -109,6 +104,52 @@ def add_reference(
     )
 
     return reference, "ADDED"
+
+
+def _append_reference(collection, image_id, duration=1):
+    reference = collection.add()
+    reference.uid = generate_uid("ref")
+    reference.image_id = image_id
+    reference.duration = duration
+    reference.instruction = ""
+    return reference
+
+
+def add_references(cut, category, image_ids, insertion_index):
+    """Insert a validated batch as one edit. Return new UIDs and duplicate count."""
+    collection = get_reference_collection(cut, category)
+    size = len(collection)
+    if type(insertion_index) is not int or not 0 <= insertion_index <= size:
+        raise ValueError("資料の挿入位置が不正です")
+    known = {ref.image_id for ref in collection}
+    new_images = list(dict.fromkeys(uid for uid in image_ids if uid not in known))
+    duplicates = len(image_ids) - len(new_images)
+    if not new_images:
+        return [], duplicates
+
+    active_property = get_active_index_property(category)
+    previous_active = getattr(cut, active_property)
+    added_uids = []
+    moved = 0
+    try:
+        for uid in new_images:
+            added_uids.append(_append_reference(collection, uid).uid)
+        if insertion_index < size:
+            for offset in range(len(added_uids)):
+                collection.move(size + offset, insertion_index + offset)
+                moved += 1
+        setattr(cut, active_property, insertion_index + len(added_uids) - 1)
+    except Exception:
+        # Only new rows move. Removing their inserted prefix and remaining
+        # suffix restores the original order, including a partially filled row.
+        for index in range(insertion_index + moved - 1, insertion_index - 1, -1):
+            collection.remove(index)
+        while len(collection) > size:
+            collection.remove(len(collection) - 1)
+        setattr(cut, active_property, previous_active)
+        raise
+    return added_uids, duplicates
+
 
 
 def remove_reference(

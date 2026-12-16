@@ -12,23 +12,29 @@ import sys
 import tempfile
 
 import bpy
+from bpy.app.handlers import persistent
+
+from ..core import project_context
+from ..core.project_context import get_active_project, project_token, renew_project_token
 
 from ..ipc.manager_ipc import read_json, write_json_atomic
-from ..managers.image_manager import add_image_asset
+from ..managers.image_manager import ImageAssetsInUseError, add_image_asset, remove_image_assets
 from ..managers.reference_manager import (
-    add_reference, get_reference_collection, move_reference, remove_reference,
+    add_reference, add_references, get_reference_collection, move_reference, remove_reference,
 )
 from ..managers.cut_manager import add_cut, remove_cut
-from ..storage.project_io import save_project, load_project
-from ..managers.timeline_manager import sync_reference_display
+from ..storage.project_io import load_project, project_is_dirty, project_revision, save_project
+from ..managers.timeline_manager import display_reference
 from ..managers import camera_overlay_manager
+from ..managers.history_manager import history
 
 
 _process = None
 _session_dir = None
-_source_window_pointer = None
 _last_live_signature = None
 _last_live_error = None
+_snapshot_version = 0
+_last_snapshot = None
 
 
 def _python_commands():
@@ -65,13 +71,7 @@ def _find_external_python():
 
 
 def _current_window_and_scene():
-    wm = bpy.context.window_manager
-    if wm is None or _source_window_pointer is None:
-        raise RuntimeError("Blenderの元ウィンドウが見つかりません")
-    window = next(
-        (w for w in wm.windows if w.as_pointer() == _source_window_pointer),
-        None,
-    )
+    window = project_context.get_active_window()
     if window is None or window.scene is None:
         raise RuntimeError("管理元ウィンドウまたはSceneが失われました")
     return window, window.scene
@@ -85,8 +85,9 @@ def _active_cut(project):
 
 
 def _snapshot():
+    global _snapshot_version, _last_snapshot
     _, scene = _current_window_and_scene()
-    project = scene.animref_project
+    project = get_active_project()
     used = {asset.uid: set() for asset in project.images}
     cuts = []
     labels = {
@@ -130,7 +131,16 @@ def _snapshot():
             "path": path,
             "categories": sorted(used.get(asset.uid, set())),
         })
-    return {
+    display_frame, reference, _ = display_reference(project, scene)
+    revision = project_revision(project)
+    state = {
+        "project_token": project_token(),
+        "history": history.state(project),
+        "project_revision": revision,
+        "project_dirty": project_is_dirty(project, revision),
+        "fps": project.fps,
+        "display_frame": display_frame,
+        "display_reference_uid": reference.uid if reference is not None else None,
         "scene": scene.name,
         "scene_token": str(scene.as_pointer()) if hasattr(scene, "as_pointer") else scene.name,
         "frame": scene.frame_current,
@@ -138,21 +148,61 @@ def _snapshot():
         # UI_BRIDGE_SAVE_REORDER_V1
         "project_filepath": project.project_filepath,
         "auto_sync": project.auto_sync,
-        "overlay_enabled": scene.animref_overlay_enabled,  # UI_V4_CAMERA_OVERLAY
-        "overlay_opacity": scene.animref_overlay_opacity,
+        "overlay_enabled": project.overlay_enabled,  # UI_V4_CAMERA_OVERLAY
+        "overlay_opacity": project.overlay_opacity,
         "active_category": project.active_category,
         "active_cut_index": project.active_cut_index,
         "cuts": cuts,
         "images": images,
     }
 
+    if state != _last_snapshot:
+        _snapshot_version += 1
+        _last_snapshot = state
+    return dict(state, state_version=_snapshot_version)
 
-def _refresh_display(scene):
-    if scene.animref_project.auto_sync:
-        try:
-            sync_reference_display(scene)
-        except Exception as exc:
-            print("[AnimRef][Qt Manager] Sync warning:", exc)
+
+def _add_reference_batch(project, args):
+    cut = _active_cut(project)
+    category = args.get("category")
+    if args.get("cut_uid") != cut.uid or category != project.active_category:
+        raise ValueError("登録先のカット・資料種別が変わりました。選び直してください。")
+
+    collection = get_reference_collection(cut, category)
+    if args.get("expected_refs") != [ref.uid for ref in collection]:
+        raise ValueError("登録資料の順序が変わりました。画面を更新してやり直してください。")
+    slot = args.get("insertion_index")
+    if slot is None:
+        slot = len(collection)
+    if type(slot) is not int or not 0 <= slot <= len(collection):
+        raise ValueError("資料の挿入位置が不正です")
+
+    uids = args.get("uids")
+    if (not isinstance(uids, list) or not 1 <= len(uids) <= len(project.images)
+            or any(not isinstance(uid, str) or not uid.strip() for uid in uids)
+            or len(set(uids)) != len(uids)):
+        raise ValueError("登録対象の画像UIDまたは件数が不正です")
+    wanted = set(uids)
+    ordered = [image.uid for image in project.images if image.uid in wanted]
+    if len(ordered) != len(wanted) or set(ordered) != wanted:
+        raise ValueError("登録対象の画像を特定できません。画像を選び直してください。")
+    return add_references(cut, category, ordered, slot)
+
+
+
+_EDIT_NAMES = {
+    "import_images": "画像を追加",
+    "remove_images": "画像を削除",
+    "add_cut": "カットを追加",
+    "remove_cut": "カットを削除",
+    "update_cut": "カット設定を変更",
+    "add_reference": "資料を登録",
+    "add_references": "資料を一括登録",
+    "remove_reference": "資料を削除",
+    "move_reference": "資料を並べ替え",
+    "reorder_reference": "資料を並べ替え",
+    "update_reference": "表示尺・指示文を変更",
+}
 
 
 def _process_request(request):
@@ -163,11 +213,43 @@ def _process_request(request):
     if not isinstance(args, dict):
         raise ValueError("Invalid request args")
     _, scene = _current_window_and_scene()
-    project = scene.animref_project
-    expect_scene = request.get("expect_scene")
-    if action != "snapshot" and expect_scene != scene.name:
-        raise ValueError("Blender側のSceneが変わりました。画面を更新してください")
+    if action != "snapshot" and request.get("expect_project_token") != project_token():
+        return {"ok": False, "code": "PROJECT_CHANGED",
+                "message": "Blender側のProjectが変わりました。画面を更新してください"}
 
+    project = get_active_project()
+    if (action == "create_project" or (action == "save_project" and "expected_revision" in args)):
+        if args.get("expected_revision") != project_revision(project):
+            return {"ok": False, "message": "Projectの内容が変わりました。画面を更新してやり直してください。"}
+    if action in {"undo", "redo"}:
+        try:
+            project, name = history.step(project, action, args.get("history_version"))
+        except ValueError as exc:
+            return {"ok": False, "message": str(exc), "state": _snapshot()}
+        operation = "元に戻す" if action == "undo" else "やり直す"
+        response = {"ok": True, "message": f"{operation}：{name}"}
+    else:
+        name = _EDIT_NAMES.get(action)
+        if action == "save_project" and args.get("ref_update") is not None:
+            name = "表示尺・指示文を変更"
+        before = history.begin(project) if name else None
+        response = _dispatch_request(action, args, project, scene)
+        if response["ok"] and before is not None:
+            history.commit(project, name, before)
+        if response["ok"] and action in {"create_project", "load_project"}:
+            history.clear()
+
+    if response["ok"] and action not in {"snapshot", "set_overlay_enabled", "set_overlay_opacity",
+                                         "refresh_viewer", "remove_images", "create_project"}:
+        try:
+            camera_overlay_manager.sync_overlay(project, scene)
+        except Exception as exc:
+            print("[AnimRef][Overlay] Warning:", exc)
+    response["state"] = _snapshot()
+    return response
+
+
+def _dispatch_request(action, args, project, scene):
     message = "更新しました"
     if action == "snapshot":
         message = "Blenderに接続しました"
@@ -175,37 +257,37 @@ def _process_request(request):
         enabled = args.get("enabled")
         if not isinstance(enabled, bool):
             raise ValueError("自動同期はON/OFFで指定してください")
+        display_reference(project, scene)
         project.auto_sync = enabled
-        if enabled:
-            _refresh_display(scene)
         message = "自動同期をONにしました" if enabled else "自動同期をOFFにしました"
     elif action == "set_overlay_enabled":
         enabled = args.get('enabled')
         if not isinstance(enabled, bool):
             raise ValueError('カメラ重畳はON/OFFで指定してください')
-        status = camera_overlay_manager.set_enabled(scene, enabled)
+        status = camera_overlay_manager.set_enabled(project, scene, enabled)
         message = f'カメラ重畳: {status}'
     elif action == "set_overlay_opacity":
         percent = args.get('percent')
         if type(percent) is not int or not 0 <= percent <= 100:
             raise ValueError('不透明度は0〜100の整数で指定してください')
-        camera_overlay_manager.set_opacity(scene, percent / 100.0)
+        camera_overlay_manager.set_opacity(project, scene, percent / 100.0)
         message = f'重畳不透明度を{percent}%に変更しました'
     elif action == "refresh_viewer":
-        camera_overlay_manager.sync_overlay(scene, explicit=True)
+        display_reference(project, scene, explicit=True)
+        camera_overlay_manager.sync_overlay(project, scene)
         message = '現在フレームの資料を更新しました'
     elif action == "select_cut":
         index = int(args.get("index", -1))
         if not 0 <= index < len(project.cuts):
             raise ValueError("カットの番号が不正です")
         project.active_cut_index = index
-        _refresh_display(scene)
+        display_reference(project, scene, explicit=True)
     elif action == "select_category":
         category = args.get("category")
         if category not in {"STORYBOARD", "LAYOUT", "KEYFRAME"}:
             raise ValueError("資料種別が不正です")
         project.active_category = category
-        _refresh_display(scene)
+        display_reference(project, scene, explicit=True)
     elif action == "add_cut":
         cut = add_cut(project)
         message = f"{cut.name}を追加しました"
@@ -213,7 +295,6 @@ def _process_request(request):
         index = project.active_cut_index
         if not remove_cut(project, index):
             raise ValueError("カットを削除できませんでした")
-        _refresh_display(scene)
     elif action == "update_cut":
         cut = _active_cut(project)
         name = str(args.get("name", "")).strip()
@@ -222,7 +303,6 @@ def _process_request(request):
             raise ValueError("カット名または開始フレームが不正です")
         cut.name = name
         cut.timeline_start = frame
-        _refresh_display(scene)
     elif action == "import_images":
         paths = args.get("paths")
         if not isinstance(paths, list) or not 1 <= len(paths) <= 100:
@@ -238,6 +318,31 @@ def _process_request(request):
             f"画像追加 {counts['ADDED']}枚 / 重複 {counts['DUPLICATE']}枚"
             f" / 失敗 {counts['FAILED']}枚"
         )
+    elif action == "remove_images":
+        uids = args.get("uids")
+        try:
+            if (not isinstance(uids, list) or not uids
+                    or any(not isinstance(uid, str) or not uid.strip() for uid in uids)
+                    or len(set(uids)) != len(uids)):
+                raise ValueError("削除対象の画像UIDが不正です。画像を選び直してください。")
+            count = remove_image_assets(project, uids)
+        except ImageAssetsInUseError as exc:
+            return {"ok": False, "message": str(exc), "image_usage": exc.usage}
+        except ValueError as exc:
+            return {"ok": False, "message": str(exc)}
+        return {"ok": True, "message": f"画像プールから{count}枚削除しました"}
+    elif action == "add_references":
+        try:
+            added, duplicates = _add_reference_batch(project, args)
+        except Exception as exc:
+            if not isinstance(exc, ValueError):
+                print("[AnimRef][Batch registration]", exc)
+            failed = len(args["uids"]) if isinstance(args.get("uids"), list) else 0
+            return {"ok": False, "message": f"資料登録を中止しました。{exc}",
+                    "reference_counts": {"added": 0, "duplicates": 0, "failed": failed}}
+        return {"ok": True, "message": f"資料追加 {len(added)}件 / 重複スキップ {duplicates}件",
+                "reference_counts": {"added": len(added), "duplicates": duplicates, "failed": 0},
+                "reveal_reference_uid": added[0] if added and args.get("insertion_index") is not None else None}
     elif action == "add_reference":
         cut = _active_cut(project)
         uid = args.get("image_id", "")
@@ -248,7 +353,6 @@ def _process_request(request):
             message = "この画像は現在のカテゴリに登録済みです"
         else:
             message = "資料を末尾に登録しました"
-        _refresh_display(scene)
     elif action in {"remove_reference", "move_reference", "update_reference", "reorder_reference"}:
         cut = _active_cut(project)
         coll = get_reference_collection(cut, project.active_category)
@@ -275,6 +379,10 @@ def _process_request(request):
                 coll.move(index, dest)
             message = f"資料を{dest + 1}番目へ移動しました"
         else:
+            if ("expected_duration" in args and
+                    (args["expected_duration"] != coll[index].duration
+                     or args.get("expected_instruction") != coll[index].instruction)):
+                raise ValueError("資料がBlender側で更新されています。画面を更新して入力を確認してください。")
             duration = int(args.get("duration", 0))
             instruction = args.get("instruction", "")
             if not 1 <= duration <= 1_000_000:
@@ -283,7 +391,6 @@ def _process_request(request):
                 raise ValueError("指示文が長すぎます")
             coll[index].duration = duration
             coll[index].instruction = instruction
-        _refresh_display(scene)
     elif action == "save_project":
         path = args.get("path", "")
         if not isinstance(path, str) or not path.lower().endswith(".json"):
@@ -317,26 +424,34 @@ def _process_request(request):
                 coll[index].duration = old_duration
                 coll[index].instruction = old_instruction
                 raise
-            _refresh_display(scene)
         else:
             save_project(project, path)
         message = "プロジェクトをJSONに保存しました"
+    elif action == "create_project":
+        retiring_overlay = False
+        try:
+            with project_context.stage_new_project(args.get("name")):
+                retiring_overlay = True
+                camera_overlay_manager.clear_owned_overlays()
+        except Exception:
+            if retiring_overlay:
+                try:
+                    camera_overlay_manager.sync_overlay(project, scene)
+                except Exception as exc:
+                    print("[AnimRef][Overlay] Restore warning:", exc)
+            raise
+        return {"ok": True, "message": "新規プロジェクトを作成しました"}
     elif action == "load_project":
         path = args.get("path", "")
         if not isinstance(path, str) or not path.lower().endswith(".json"):
             raise ValueError(".jsonを指定してください")
         load_project(project, path)
-        _refresh_display(scene)
+        renew_project_token()
         message = "JSONプロジェクトを読み込みました"
     else:
         raise ValueError("Unsupported action: " + str(action))
 
-    # Explicit changes in Manager/Viewer must also update a held overlay
-    # when the Cut/Category has changed (but not on mere Timeline movement).
-    if action not in {'snapshot', 'set_overlay_enabled',
-                      'set_overlay_opacity', 'refresh_viewer'}:
-        camera_overlay_manager.sync_overlay(scene)
-    return {"ok": True, "message": message, "state": _snapshot()}
+    return {"ok": True, "message": message}
 
 
 # UI_V3_TIMELINE_LIVE_PUBLISH
@@ -352,7 +467,7 @@ def _publish_viewer_state(root):
         # Also update the camera overlay while Qt is running; no bpy on Qt.
         try:
             _, scene = _current_window_and_scene()
-            camera_overlay_manager.sync_overlay(scene)
+            camera_overlay_manager.sync_overlay(get_active_project(), scene)
         except Exception as overlay_error:
             # A camera/asset problem must not stop Timeline state publishing.
             print('[AnimRef][Overlay] Warning:', overlay_error)
@@ -372,7 +487,7 @@ def _publish_viewer_state(root):
 
 
 def _pump():
-    global _process, _session_dir, _source_window_pointer
+    global _process, _session_dir
     if _process is None or _session_dir is None or _process.poll() is not None:
         _cleanup()
         return None
@@ -396,7 +511,7 @@ def _pump():
 
 
 def _cleanup():
-    global _process, _session_dir, _source_window_pointer
+    global _process, _session_dir
     global _last_live_signature, _last_live_error
     try:
         if _process is not None or _session_dir is not None:
@@ -405,7 +520,7 @@ def _cleanup():
         _last_live_signature = None
         _last_live_error = None
         _process = None
-        _source_window_pointer = None
+        project_context.source_window_pointer = None
         if _session_dir is not None:
             shutil.rmtree(_session_dir, ignore_errors=True)
             _session_dir = None
@@ -429,12 +544,13 @@ class ANIMREF_OT_OpenExternalManager(bpy.types.Operator):
         return not bpy.app.background and context.window is not None and context.scene is not None
 
     def execute(self, context):
-        global _process, _session_dir, _source_window_pointer
+        global _process, _session_dir
         if _process is not None and _process.poll() is None:
             self.report({'INFO'}, "AnimRef Managerは既に開いています")
             return {'FINISHED'}
         try:
             _stop()
+            get_active_project()
             interpreter = _find_external_python()
             addon_dir = Path(__file__).resolve().parent.parent
             app_path = addon_dir / "qt" / "qt_manager_app.py"
@@ -444,7 +560,7 @@ class ANIMREF_OT_OpenExternalManager(bpy.types.Operator):
             root = Path(_session_dir)
             (root / "requests").mkdir()
             (root / "responses").mkdir()
-            _source_window_pointer = context.window.as_pointer()
+            project_context.source_window_pointer = context.window.as_pointer()
             cmd = interpreter + [str(app_path), "--bridge-dir", str(root)]
             with (root / "manager.log").open("w", encoding="utf-8") as log:
                 _process = subprocess.Popen(
@@ -463,12 +579,40 @@ class ANIMREF_OT_OpenExternalManager(bpy.types.Operator):
         return {'FINISHED'}
 
 
+@persistent
+def _before_load(_):
+    _stop()
+    renew_project_token()
+    history.clear()
+
+
+@persistent
+def _after_load(_):
+    try:
+        camera_overlay_manager.end_session()
+    except RuntimeError as exc:
+        print("[AnimRef]", exc)
+
+
+@persistent
+def _after_native_history(_):
+    history.invalidate_external("Blender本体で元に戻す・やり直しが実行されたため、AnimRefの編集履歴を初期化しました。")
+
+
 def register():
-    camera_overlay_manager.register()
+    bpy.app.handlers.undo_post.append(_after_native_history)
+    bpy.app.handlers.redo_post.append(_after_native_history)
+    bpy.app.handlers.load_pre.append(_before_load)
+    bpy.app.handlers.load_post.append(_after_load)
     bpy.utils.register_class(ANIMREF_OT_OpenExternalManager)
 
 
 def unregister():
     _stop()
     bpy.utils.unregister_class(ANIMREF_OT_OpenExternalManager)
-    camera_overlay_manager.unregister()
+    bpy.app.handlers.load_pre.remove(_before_load)
+    bpy.app.handlers.load_post.remove(_after_load)
+    bpy.app.handlers.undo_post.remove(_after_native_history)
+    bpy.app.handlers.redo_post.remove(_after_native_history)
+    history.clear()
+    camera_overlay_manager.end_session()

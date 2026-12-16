@@ -129,30 +129,34 @@ def check_blender_reorder():
             "_current_window_and_scene": lambda: (None, scene),
             "_active_cut": lambda p: cut,
             "get_reference_collection": lambda c, cat: c.refs,
-            "_refresh_display": lambda s: None,
-            "camera_overlay_manager": SimpleNamespace(sync_overlay=lambda s: None),
+            "get_active_project": lambda: proj,
+            "project_token": lambda: "project",
+            "camera_overlay_manager": SimpleNamespace(sync_overlay=lambda p, s: None),
             "_snapshot": lambda: {"scene": "Scene", "project_filepath": proj.project_filepath},
             "save_project": fake_save,
         }
+        scope["_dispatch_request"] = extract_func(BRIDGE, "_dispatch_request", namespace=scope)
+        scope["_EDIT_NAMES"] = {}
+        scope["history"] = SimpleNamespace(begin=lambda p: {}, commit=lambda *_: None)
         return refs, proj, scope
     for src in range(4):
         for dest in range(4):
             refs, proj, scope = build_env()
             handler = extract_func(BRIDGE, "_process_request", namespace=scope)
-            result = handler({"action": "reorder_reference", "args": {"index":src, "uid": "ABCD"[src], "to_index":dest}, "expect_scene":"Scene"})
+            result = handler({"action": "reorder_reference", "args": {"index":src, "uid": "ABCD"[src], "to_index":dest}, "expect_project_token":"project"})
             assert result["ok"] and result["state"]["scene"] == "Scene"
             assert [r.uid for r in refs][dest] == "ABCD"[src]
     refs, proj, scope = build_env()
     handler = extract_func(BRIDGE, "_process_request", namespace=scope)
     try:
-        handler({"action": "reorder_reference", "args": {"index":0,"uid":"WRONG","to_index":3}, "expect_scene":"Scene"})
+        handler({"action": "reorder_reference", "args": {"index":0,"uid":"WRONG","to_index":3}, "expect_project_token":"project"})
     except ValueError:
         pass
     else:
         raise AssertionError("Mismatched UID must reject stale request")
     assert [r.uid for r in refs] == ["A", "B", "C", "D"]
     try:
-        handler({"action": "reorder_reference", "args": {"index":0,"uid":"A","to_index":10}, "expect_scene":"Scene"})
+        handler({"action": "reorder_reference", "args": {"index":0,"uid":"A","to_index":10}, "expect_project_token":"project"})
     except ValueError:
         pass
     else:
@@ -168,7 +172,7 @@ def check_blender_reorder():
             "instruction":"new note",
         },
     }
-    result = handler({"action":"save_project", "args":save_args, "expect_scene":"Scene"})
+    result = handler({"action":"save_project", "args":save_args, "expect_project_token":"project"})
     assert result["ok"] and proj.project_filepath == save_args["path"]
     assert refs[0].duration == 12 and refs[0].instruction == "new note"
     # Failed disk writes must not leave editor changes applied in Blender.
@@ -176,9 +180,10 @@ def check_blender_reorder():
     def fail_save(project,path):
         raise PermissionError("disk is read-only")
     scope["save_project"] = fail_save
+    scope["_dispatch_request"] = extract_func(BRIDGE, "_dispatch_request", namespace=scope)
     handler = extract_func(BRIDGE, "_process_request", namespace=scope)
     try:
-        handler({"action":"save_project", "args":save_args, "expect_scene":"Scene"})
+        handler({"action":"save_project", "args":save_args, "expect_project_token":"project"})
     except PermissionError:
         pass
     else:

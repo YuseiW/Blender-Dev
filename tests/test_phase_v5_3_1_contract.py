@@ -32,7 +32,7 @@ def main():
     assert 'from . import viewer_panel' not in ui
     assert 'from . import viewer\n' not in ops
     assert ('animref.open_external_manager' in panel and 'animref.open_viewer' not in panel)
-    assert 'LEGACY_VIEWER_RETIRED' in tl and 'frame_changed(scene)' in tl
+    assert 'LEGACY_VIEWER_RETIRED' in tl and 'frame_changed(store.animref_project, scene)' in tl
     print('PASS: retired sources removed and Qt / camera / timeline / launcher preserved')
 
 if __name__=='__main__':

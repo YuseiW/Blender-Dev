@@ -760,3 +760,60 @@ Qt process exit disables camera overlay for all Scenes and removes only AnimRef-
 ## Phase V-5.3 (2026-11-25 JST)
 
 事前確認: GitHub cf31df16、V-5.2成功はユーザー報告。V-5.3で旧Viewer 3ファイルと表示専用4関数を撤去し、旧UI撤去受入試験を通常回帰へ復帰。実機確認は適用後。
+
+## Phase F-1.1 (2026-12-14 JST)
+
+総合テストVW-11/BL-04を受け、d3b883bのBridge/Qtを確認。ManagerのScene検知不足と名前のみの照合を修正。旧Sceneの保留操作を破棄し、未適用のフォームは保持。模擬試験は適用時に実行。実データ破壊の有無とWindows/Blender実機結果は未確認。
+
+## Phase F-1（2026-12-16 JST）
+
+- 着手時の HEAD は d3b883b。作業ツリーに旧 F-1.1 の Bridge・Qt・テスト変更があり、Scene 単位の分離方針が今回の要求と競合していた。F1_SCENE_INDEPENDENT_PROJECT.md の仕様を採用した。
+- 共通 Project の取得、Text への非破壊移行、Project トークン付き IPC、切替時の表示資料保持、カメラ重畳の順で実装した。旧 Scene のバックアップと JSON ファイル形式を維持した。
+- .venv の Python で -B tests/run_regression.py の 9 本が PASS。Blender 5.2.1 background で tests/test_f1_blender.py と tests/integration_smoke.py が PASS。外部 Python 3.14 と PySide6 6.12.0 で py -3 -B tests/test_f1_qt.py が PASS。
+- Blender と Qt の GUI 統合操作は未確認。VW-11 / BL-04 では、別フレームの新規・複製 Scene、未適用の指示文、Viewer のズーム・パン・スクロール、カメラ切替と既存背景を確認する。
+- 複数の異なる旧 Project があるファイルでは、移行を中止して候補の Scene 名を通知する。共有 Camera データではウィンドウごとに独立した背景を表示できない。
+
+## Phase F-2（2026-12-16 JST）
+
+- 着手時の HEAD は d3b883b。作業ツリーに F-1 の共有 Project 実装があり、既存の非 GUI 回帰 9 本はすべて PASS。既知の GUI 統合未確認と共有 Camera の制約は継続。
+- PL-03〜PL-05 に対応。Image Manager に全対象の検証と一括削除を追加し、IPC の Project 照合を再利用した。Qt Manager の画像プールに複数選択と確認・警告ダイアログを追加した。削除だけの Snapshot では画像プールの該当行だけを取り除く。
+- .venv の Python で -B tests/run_regression.py の 10 本が PASS。新規 test_f2_image_pool.py は F2-T01〜T14 をカバーする。
+- Blender 5.2.1 background で test_f2_blender.py、test_f1_blender.py、integration_smoke.py が PASS。F-2 では Scene 切替後の共通 RNA の削除、再インポート、元ファイル、使用中の重畳とカメラ背景・マテリアルが参照するユーザー画像の保護を確認した。
+- 外部 Python 3.14 と PySide6 6.12.0 のオフスクリーンで test_f2_qt.py、test_f1_qt.py が PASS。F-2 では Ctrl・Shift 選択、確認・キャンセル、使用中の警告、スクロール・残存選択、未適用の尺と指示文を確認した。
+- Blender と Qt の GUI 統合操作は未実施。実機では Scene 切替をまたいで混在選択の拒否、未使用分の削除、再インポート、JSON 保存と再読込を確認する。
+
+## Phase F-3（2026-12-16 JST）
+
+- 着手時の HEAD は d3b883b。作業ツリーの F-1・F-2 の実装と既存の非 GUI 回帰 10 本を確認した。
+- PJ-01〜PJ-03 に対応。Manager の新規作成、未保存確認、保存応答を待つ IPC、共通 Project の段階的な置換、初回 Save As、空 JSON 往復を実装した。
+- .venv の Python による tests/run_regression.py は 11 本 PASS。追加の test_f3_project.py と実環境を使う補足試験で F3-T01〜T18 を確認した。
+- Blender 5.2.1 background の test_f3_blender.py、test_f1_blender.py、test_f2_blender.py、integration_smoke.py は PASS。新規ストア・重畳解除の例外時の保護、ユーザーデータ保持、Scene 切替、別 Blender プロセスでの .blend 再読込を確認した。
+- 外部 Python 3.14 と PySide6 6.12.0 のオフスクリーンで test_f1_qt.py、test_f2_qt.py、test_f3_qt.py が PASS。F-3 では未適用の入力、確認・保存先のキャンセル、保存失敗・タイムアウト、成功応答後の切替、上書き確認を検証した。
+- Blender と外部 Qt を同時に操作する GUI 統合試験は未実施。実機では既存 JSON からの切替、重畳の解除と背景維持、空 Project の初回保存と再読込を確認する。
+
+## Phase F-4（2026-12-16 JST）
+
+- 着手時の HEAD は d3b883b。作業ツリーの F-1〜F-3 と既存の非 GUI 回帰 11 本を確認した。Qt の初期ページが Manager であること、初回 IPC のエラーが Manager 側にしか表示されなかったことを確認した。
+- AP-01・REQ-01 に対応。通常・再起動・デモの初期ページを Viewer に変更した。初回 Snapshot を一度送信し、接続待ち、資料あり・なし、失敗時の通知と再試行を接続した。起動後のページ選択、未適用入力の保護、Blender 側の Project・JSON・IPC 処理は従来どおり。
+- .venv の Python による tests/run_regression.py は 12 本すべて PASS。test_f4_startup.py を追加し、Viewer 初期設定、初期化順、重複要求と接続前の編集要求の抑止を検証した。
+- PySide6 6.12.0 オフスクリーンで既存の F-1〜F-3 と test_f4_qt.py がすべて PASS。F4-T01〜T16 の起動、接続遅延・失敗、ページ切替、状態保持を確認した。
+- Blender 5.2.1 background の F-1〜F-3 と既存統合スモークが PASS。Blender のボタンから外部 Qt を開く GUI 統合操作は未実施。
+
+## Phase F-5（2026-12-16 JST）
+
+- 着手時の HEAD は d3b883b。作業ツリーの F-1〜F-4、既存の複数選択、内外 D&D、F-2 の削除保護を確認した。
+- PL-10 に対応。複数選択・選択数表示、一括ボタン・D&D 登録、挿入位置線、両一覧の UID 基準の選択・スクロール保持、差分描画を実装した。Blender 側で登録前の検証と例外時の巻き戻しを行う。
+- .venv の Python で tests/run_regression.py は 13 本 PASS。test_f5_batch.py で 105 枚の一括処理、先頭・中間・末尾・空一覧、重複、陳腐化した要求、例外、JSON 往復を確認した。
+- PySide6 6.12.0 オフスクリーンで F-1〜F-5 が PASS。F-5 では Ctrl・Shift・Ctrl＋A、模擬ドロップ経由の挿入位置、105 枚規模の更新、選択・スクロール・未適用入力、再描画の抑制、自動スクロールを確認した。
+- Blender 5.2.1 background で F-1〜F-3・F-5 と既存統合スモークが PASS。F-5 では実際の RNA コレクションへの挿入、例外時の巻き戻し、Scene 共有、JSON 再読込を確認した。
+- Windows のネイティブ D&D と Blender＋外部 Qt の GUI 統合操作は未実施。Project 内の切替先ごとの登録資料スクロール履歴は保存しない。
+
+## Phase F-6（2026-12-16 JST）
+
+- 着手時の HEAD は d3b883b。F-1〜F-5 の IPC・永続化と既存の直接編集 Operator を確認した。予定の対象外で新たに追加すべき永続資料編集は見つからなかった。JSON 保存時の尺・指示文確定を資料編集として接続した。
+- PL-10 の Undo / Redo に対応した。最大 50 件のメタデータ履歴、Qt のボタンとショートカット、未確定入力の確認、Project 識別と履歴位置による競合対策、別ストアでの安全な復元を追加した。
+- .venv の Python で tests/run_regression.py の 14 本が PASS。F-6 IPC 試験で編集単位、上限、無変更・失敗時の Redo 保持、保存済み比較、履歴リセット、復元例外を確認した。
+- Blender 5.2.1 background で F-1〜F-3・F-5・F-6 と既存統合スモークが PASS。F-6 では実際の Blender 本体 Undo による履歴無効化、直接 Operator の記録、Viewer 向け Snapshot、重畳、.blend 再読込を確認した。
+- PySide6 6.12.0 オフスクリーンで F-1〜F-6 が PASS。F-6 では Ctrl＋Z/Y と Ctrl＋Shift＋Z、指示文のローカル Undo 優先、未確定入力のキャンセル・確定・破棄、連打時の一件処理を確認した。
+- Blender background のサンプル（画像 100 件、資料 200 件、履歴 50 件）で Python 履歴メモリは約 6.26 MiB、編集記録は平均 0.43 ms、履歴状態の取得は 0.21 ms、状態取得込みの Undo は 1.16 ms。計測には Qt の描画や IPC は含まれず、プロジェクトの資料量・指示文長に応じて増える。
+- Blender と外部 Qt を同時に操作する GUI 統合試験は未実施。F-7 の REQ-02（現在ページのナビゲーション強調）は仕様に記録し、F-6 では実装していない。

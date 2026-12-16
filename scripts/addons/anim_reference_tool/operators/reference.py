@@ -1,5 +1,9 @@
 import bpy
 
+from ..managers.history_manager import history
+
+from ..core.project_context import get_active_project
+
 from bpy.props import EnumProperty
 
 from ..managers.reference_manager import (
@@ -28,7 +32,7 @@ class ANIMREF_OT_AddReference(
 
     def execute(self, context):
 
-        project = context.scene.animref_project
+        project = get_active_project()
 
         # -------------------------------
         # Cut確認
@@ -76,11 +80,12 @@ class ANIMREF_OT_AddReference(
 
         category = project.active_category
 
-        reference, status = add_reference(
-            cut,
-            category,
-            image_asset.uid
-        )
+        with history.record(project, "資料を登録"):
+            reference, status = add_reference(
+                cut,
+                category,
+                image_asset.uid
+            )
 
         if status == "DUPLICATE":
 
@@ -112,7 +117,7 @@ class ANIMREF_OT_RemoveReference(
 
     def execute(self, context):
 
-        project = context.scene.animref_project
+        project = get_active_project()
 
         if len(project.cuts) == 0:
             return {'CANCELLED'}
@@ -148,11 +153,12 @@ class ANIMREF_OT_RemoveReference(
             active_property
         )
 
-        success = remove_reference(
-            cut,
-            category,
-            index
-        )
+        with history.record(project, "資料を削除"):
+            success = remove_reference(
+                cut,
+                category,
+                index
+            )
 
         if not success:
             return {'CANCELLED'}
@@ -180,7 +186,7 @@ class ANIMREF_OT_MoveReference(
 
     def execute(self, context):
 
-        project = context.scene.animref_project
+        project = get_active_project()
 
         if len(project.cuts) == 0:
             return {'CANCELLED'}
@@ -208,12 +214,13 @@ class ANIMREF_OT_MoveReference(
             else 1
         )
 
-        success = move_reference(
-            cut,
-            category,
-            index,
-            direction_value
-        )
+        with history.record(project, "資料を並べ替え"):
+            success = move_reference(
+                cut,
+                category,
+                index,
+                direction_value
+            )
 
         if not success:
             return {'CANCELLED'}

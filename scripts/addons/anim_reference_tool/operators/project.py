@@ -1,6 +1,10 @@
 
 import bpy
 
+from ..managers.history_manager import history
+
+from ..core.project_context import get_active_project, renew_project_token
+
 from bpy.props import StringProperty
 from bpy_extras.io_utils import ExportHelper, ImportHelper
 
@@ -27,7 +31,7 @@ class ANIMREF_OT_SaveProject(
     )
 
     def invoke(self, context, event):
-        project = context.scene.animref_project
+        project = get_active_project()
 
         if project.project_filepath:
             self.filepath = project.project_filepath
@@ -38,7 +42,7 @@ class ANIMREF_OT_SaveProject(
         return ExportHelper.invoke(self, context, event)
 
     def execute(self, context):
-        project = context.scene.animref_project
+        project = get_active_project()
 
         try:
             save_project(project, self.filepath)
@@ -78,10 +82,12 @@ class ANIMREF_OT_LoadProject(
     )
 
     def execute(self, context):
-        project = context.scene.animref_project
+        project = get_active_project()
 
         try:
             load_project(project, self.filepath)
+            renew_project_token()
+            history.clear()
 
             project.active_cut_index = 0
             project.active_image_index = 0

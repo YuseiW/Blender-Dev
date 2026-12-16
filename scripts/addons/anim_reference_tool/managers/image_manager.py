@@ -1,7 +1,10 @@
 import os
 import bpy
 
+from collections import Counter
+
 from ..core.utils import generate_uid
+from .reference_manager import CATEGORY_COLLECTIONS, get_reference_collection
 
 SUPPORTED_EXTENSIONS = {
     ".png",
@@ -129,3 +132,40 @@ def add_image_asset(project, filepath):
     image_asset.filepath = filepath
 
     return image_asset, "ADDED"
+
+
+class ImageAssetsInUseError(ValueError):
+    def __init__(self, usage):
+        super().__init__("使用中の画像が含まれるため削除を中止しました。未使用の画像だけを選び直してください。")
+        self.usage = usage
+
+
+def remove_image_assets(project, uids):
+    """Validate the whole batch, then remove only unused ImageAsset records."""
+    wanted = set(uids)
+    images = project.images
+    targets = {index: asset for index, asset in enumerate(images) if asset.uid in wanted}
+    if not wanted or len(targets) != len(wanted) or {a.uid for a in targets.values()} != wanted:
+        raise ValueError("画像プールの削除対象を特定できません。画面を更新して選び直してください。")
+
+    names = {asset.uid: asset.name for asset in targets.values()}
+    usage = []
+    for cut in project.cuts:
+        for category in CATEGORY_COLLECTIONS:
+            counts = Counter(
+                ref.image_id for ref in get_reference_collection(cut, category)
+                if ref.image_id in wanted
+            )
+            for uid, count in counts.items():
+                usage.append({"image_name": names[uid], "cut_name": cut.name,
+                              "category": category, "count": count})
+    if usage:
+        raise ImageAssetsInUseError(usage)
+
+    active = project.active_image_index
+    for index in reversed(targets):
+        images.remove(index)
+    # Keep the same active image when it survives, or clamp the vacated index.
+    shifted = active - sum(index < active for index in targets)
+    project.active_image_index = max(0, min(shifted, len(images) - 1))
+    return len(targets)

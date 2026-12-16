@@ -22,7 +22,7 @@ def test_legacy_files_retired():
     assert 'from . import viewer\n' not in ops
     assert 'UI_V5_2_LEGACY_IMAGE_EDITOR_RETIRED' in timeline
     assert 'def resolve_reference_at_frame(' in timeline
-    assert 'frame_changed(scene)' in timeline
+    assert 'frame_changed(store.animref_project, scene)' in timeline
     assert panel.count('"animref.open_external_manager"') == 1
     assert '"animref.open_viewer"' not in panel
     for rel in ('qt/qt_manager_app.py','qt/qt_viewer_page.py','operators/manager_external.py',

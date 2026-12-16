@@ -63,6 +63,8 @@ def select_display_frame(state, previous_frame=None, previous_scope=None, force=
     index = state.get('active_cut_index', -1)
     cut = cuts[index] if isinstance(index, int) and 0 <= index < len(cuts) else None
     cut_id = cut.get('uid', cut.get('name')) if cut else None
+    if "display_frame" in state:
+        return state["display_frame"], (state.get("project_token"), cut_id, state.get("active_category"))
     scope = (state.get('scene_token', state.get('scene')), cut_id,
              state.get('active_category'))
     frame = state.get('frame', 0)
@@ -220,6 +222,7 @@ class ViewerPage(QWidget):
         self._overlay_pending = None
         self._opacity_pending = None
         self._build()
+        self.set_snapshot(None)
 
     def _build(self):
         layout = QVBoxLayout(self)
@@ -414,15 +417,20 @@ class ViewerPage(QWidget):
         # duration edits must not silently switch the pinned image.
         locked = bool(state and not state.get('auto_sync', True)
                       and previous_scope == self._held_scope and not forced)
-        if locked:
+        if state and 'display_reference_uid' in state:
+            current, asset = pinned_reference(
+                refs, state.get('images', []), state['display_reference_uid'])
+            self._held_uid = current.get('uid') if current else None
+        elif locked:
             current, asset = pinned_reference(refs, state.get('images', []), self._held_uid)
         else:
             self._held_uid = current.get('uid') if current else None
         if not state:
-            self.frame_label.setText("Blenderに未接続")
+            self.frame_label.setText("Blenderへの接続待ち…")
         else:
             self.frame_label.setText(
-                f"{state.get('scene', '')} / {cut['name'] if cut else 'カットなし'}"
+                f"{state.get('project', '')} / {state.get('scene', '')}"
+                f" / {cut['name'] if cut else 'カットなし'}"
                 f" / Frame {state.get('frame', 0)}"
                 + (f" / 固定表示 {self._held_frame}f" if not state.get('auto_sync', True) else "")
             )
@@ -435,9 +443,13 @@ class ViewerPage(QWidget):
             if not isinstance(selected_cut, int) or not 0 <= selected_cut < self.cut_combo.count():
                 selected_cut = -1
             self.cut_combo.setCurrentIndex(selected_cut)
+        connected = state is not None
+        for control in (self.cut_combo, self.sync_toggle, self.overlay_toggle, self.opacity_slider):
+            control.setEnabled(connected)
         cat = state.get("active_category") if state else None
         for key, button in self.category_buttons.items():
             button.setChecked(key == cat)
+            button.setEnabled(connected)
         # A pending Qt command must not be undone by an older live snapshot.
         sync_value = (self._sync_pending if self._sync_pending is not None
                       else bool(state and state.get("auto_sync")))
@@ -476,7 +488,7 @@ class ViewerPage(QWidget):
             )
         else:
             self.instruction.clear()
-            self.preview_info.setText("現在フレームに登録資料はありません")
+            self.preview_info.setText("現在フレームに登録資料はありません" if connected else "")
         filename = asset.get("path", "") if asset else ""
         # Keep zoom/pan on snapshot updates of the same image. Retry a missing
         # image in case the file was restored since the last refresh.

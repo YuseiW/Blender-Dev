@@ -1,6 +1,10 @@
 import os
 import bpy
 
+from ..managers.history_manager import history
+
+from ..core.project_context import get_active_project
+
 from bpy.props import (
     StringProperty,
     CollectionProperty,
@@ -56,7 +60,7 @@ class ANIMREF_OT_ImportImages(bpy.types.Operator):
 
     def execute(self, context):
 
-        project = context.scene.animref_project
+        project = get_active_project()
 
         if not self.files:
 
@@ -77,35 +81,36 @@ class ANIMREF_OT_ImportImages(bpy.types.Operator):
             key=lambda file: file.name.lower()
         )
 
-        for selected_file in selected_files:
+        with history.record(project, "画像を追加"):
+            for selected_file in selected_files:
 
-            filepath = os.path.join(
-                self.directory,
-                selected_file.name
-            )
+                filepath = os.path.join(
+                    self.directory,
+                    selected_file.name
+                )
 
-            image_asset, status = add_image_asset(
-                project,
-                filepath
-            )
-
-            if status == "ADDED":
-
-                added_count += 1
-
-            elif status == "DUPLICATE":
-
-                duplicate_count += 1
-
-            else:
-
-                failed_count += 1
-
-                print(
-                    "[AnimRef]",
-                    status,
+                image_asset, status = add_image_asset(
+                    project,
                     filepath
                 )
+
+                if status == "ADDED":
+
+                    added_count += 1
+
+                elif status == "DUPLICATE":
+
+                    duplicate_count += 1
+
+                else:
+
+                    failed_count += 1
+
+                    print(
+                        "[AnimRef]",
+                        status,
+                        filepath
+                    )
 
         message = (
             f"{added_count}枚追加"

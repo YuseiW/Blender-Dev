@@ -1,6 +1,9 @@
+from hashlib import sha256
 import json
 import os
+from tempfile import NamedTemporaryFile
 
+from ..core.project_defaults import DEFAULT_PROJECT_FPS, DEFAULT_PROJECT_NAME
 from ..core.utils import generate_uid
 from .validation import validate_project_data
 
@@ -113,6 +116,24 @@ def project_to_dict(project, project_filepath):
     }
 
 
+def _json_revision(data):
+    encoded = json.dumps(data, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    return sha256(encoded.encode("ascii")).hexdigest()
+
+
+def project_revision(project):
+    return _json_revision(project_to_dict(project, project.project_filepath))
+
+
+def project_is_dirty(project, revision):
+    baseline = getattr(project, "json_baseline", "")
+    if baseline:
+        return revision != baseline
+    # A pre-F-3 .blend has no record of the last JSON state.
+    return bool(project.project_filepath or project.images or project.cuts
+                or project.project_name != DEFAULT_PROJECT_NAME or project.fps != DEFAULT_PROJECT_FPS)
+
+
 # ============================================================
 # Save
 # ============================================================
@@ -136,20 +157,21 @@ def save_project(project, filepath):
         filepath
     )
 
-    with open(
-        filepath,
-        "w",
-        encoding="utf-8"
-    ) as file:
-
-        json.dump(
-            data,
-            file,
-            ensure_ascii=False,
-            indent=4
-        )
+    # Write beside the destination so a failed save cannot truncate its JSON.
+    temp_path = None
+    try:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=project_directory,
+                                suffix=".tmp", delete=False) as file:
+            temp_path = file.name
+            json.dump(data, file, ensure_ascii=False, indent=4)
+        os.replace(temp_path, filepath)
+        temp_path = None
+    finally:
+        if temp_path is not None:
+            os.unlink(temp_path)
 
     project.project_filepath = filepath
+    project.json_baseline = _json_revision(data)
 
 
 # ============================================================
@@ -242,6 +264,7 @@ def load_project(project, filepath):
             resolve_paths=True,
             restore_selection=False,
         )
+        project.json_baseline = project_revision(project)
 
     # ----------------------------------
     # 5. エラー時は復元する
@@ -309,45 +332,62 @@ def load_project(project, filepath):
 # Backup Current Project
 # ==========================================
 
-def _capture_project_state(project):
-    """
-    現在のProjectをメモリ上の辞書に退避する。
-    画像パスは変換せず、そのまま保持する。
-    """
-
-    cuts = []
-
-    for cut in project.cuts:
-        cut_data = cut_to_dict(cut)
-
-        for prop in (
-            "active_storyboard_index",
-            "active_layout_index",
-            "active_keyframe_index",
-        ):
-            cut_data[prop] = getattr(cut, prop)
-
-        cuts.append(cut_data)
-
+def capture_materials(project):
+    """Independent, path-preserving metadata shared by backup and edit history."""
     return {
         "project_name": project.project_name,
-        "project_filepath": project.project_filepath,
         "fps": project.fps,
-        "active_image_index": project.active_image_index,
-        "active_cut_index": project.active_cut_index,
-        "active_category": project.active_category,
-
         "images": [
-            {
-                "uid": img.uid,
-                "name": img.name,
-                "filepath": img.filepath,
-            }
+            {"uid": img.uid, "name": img.name, "filepath": img.filepath}
             for img in project.images
         ],
-
-        "cuts": cuts,
+        "cuts": [cut_to_dict(cut) for cut in project.cuts],
     }
+
+
+def _capture_project_state(project):
+    data = capture_materials(project)
+    for cut, cut_data in zip(project.cuts, data["cuts"]):
+        for prop in ("active_storyboard_index", "active_layout_index", "active_keyframe_index"):
+            cut_data[prop] = getattr(cut, prop)
+    return dict(data, project_filepath=project.project_filepath,
+                active_image_index=project.active_image_index,
+                active_cut_index=project.active_cut_index, active_category=project.active_category)
+
+
+def _restore_index(previous_items, previous_index, restored_items):
+    if 0 <= previous_index < len(previous_items):
+        uid = previous_items[previous_index].uid
+        for index, item in enumerate(restored_items):
+            if item.uid == uid:
+                return index
+    return max(0, min(previous_index, len(restored_items) - 1))
+
+
+def restore_materials(project, data):
+    """Prepare new RNA before committing, preserving current save and view state."""
+    from ..core.project_context import stage_project_store
+
+    with stage_project_store({}) as restored:
+        _apply_project_data(restored, data, project.project_filepath, resolve_paths=False)
+        restored.json_baseline = project.json_baseline
+        restored.auto_sync = project.auto_sync
+        restored.overlay_enabled = project.overlay_enabled
+        restored.overlay_opacity = project.overlay_opacity
+        restored.active_category = project.active_category
+        restored.active_image_index = _restore_index(project.images, project.active_image_index, restored.images)
+        restored.active_cut_index = _restore_index(project.cuts, project.active_cut_index, restored.cuts)
+        previous_cuts = {cut.uid: cut for cut in project.cuts}
+        for cut in restored.cuts:
+            previous = previous_cuts.get(cut.uid)
+            if previous is None:
+                continue
+            for category in ("storyboard", "layout", "keyframe"):
+                items = f"{category}_items"
+                prop = f"active_{category}_index"
+                setattr(cut, prop, _restore_index(
+                    getattr(previous, items), getattr(previous, prop), getattr(cut, items)))
+    return restored
 
 
 # ==========================================
